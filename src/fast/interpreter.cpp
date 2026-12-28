@@ -1593,6 +1593,21 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
     }
 }
 
+// Turns the lights into model space, if they or the matrix changed since the last time.
+void Interpreter::UpdateLightCoeffs() {
+    if (!mRsp->lights_changed) {
+        return;
+    }
+    for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
+        CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
+    }
+    /*static const Light_t lookat_x = {{0, 0, 0}, 0, {0, 0, 0}, 0, {127, 0, 0}, 0};
+    static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};*/
+    CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
+    CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
+    mRsp->lights_changed = false;
+}
+
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
     // Local copies: the compiler can't prove that writing a loaded vertex leaves the matrix alone.
     float mp[4][4];
@@ -1636,16 +1651,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         short V = v->tc[1] * scale_t >> 16;
 
         if (geometry_mode & G_LIGHTING) {
-            if (mRsp->lights_changed) {
-                for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
-                    CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
-                }
-                /*static const Light_t lookat_x = {{0, 0, 0}, 0, {0, 0, 0}, 0, {127, 0, 0}, 0};
-                static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};*/
-                CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
-                CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
-                mRsp->lights_changed = false;
-            }
+            UpdateLightCoeffs();
 
             int r = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[0];
             int g = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[1];
@@ -3977,6 +3983,23 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
         c.texClamp[t][1] = (ts.tex_height2[t] - 0.5f) / ts.tex_height[t];
     }
 
+    if ((mRsp->geometry_mode & G_LIGHTING) != 0) {
+        const int num_lights = mRsp->current_num_lights - 1;
+        const auto set_color = [](float out[4], const F3DLight& light) {
+            for (int i = 0; i < 3; i++) {
+                out[i] = light.l.col[i];
+            }
+        };
+        set_color(c.ambient, mRsp->current_lights[num_lights]);
+        c.ambient[3] = 1.0f + num_lights;
+        for (int j = 0; j < num_lights; j++) {
+            for (int i = 0; i < 3; i++) {
+                c.lightDir[j][i] = mRsp->current_lights_coeffs[j][i] / 127.0f;
+            }
+            set_color(c.lightColor[j], mRsp->current_lights[j]);
+        }
+    }
+
     const RGBA shade{};
     for (int j = 0; j < ts.numInputs; j++) {
         for (int k = 0; k < 1 + (ts.use_alpha ? 1 : 0); k++) {
@@ -3998,11 +4021,28 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
     }
 }
 
-bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
-    // Lit vertices depend on the lights, and a custom shader brings its own vertex shader.
-    if (!mStaticGeometryEnabled || !mRapi->SupportsStaticMeshes() || ucode_handler_index != ucode_f3dex2 ||
-        (mRsp->geometry_mode & G_LIGHTING) != 0 || !mShaderStack.empty() || mGfxDebugger->IsDebugging()) {
+// The static vertex shaders know directional lights, which is all that rooms use.
+bool Interpreter::CanLightStaticRuns() const {
+    const int num_lights = mRsp->current_num_lights - 1;
+    if ((mRsp->geometry_mode & G_TEXTURE_GEN) != 0 || num_lights < 0 || num_lights > MAX_STATIC_MESH_LIGHTS) {
         return false;
+    }
+    return (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) == 0 ||
+           std::none_of(mRsp->current_lights, mRsp->current_lights + num_lights,
+                        [](const F3DLight& light) { return light.p.unk3 != 0; });
+}
+
+bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
+    // A custom shader brings its own vertex shader.
+    if (!mStaticGeometryEnabled || !mRapi->SupportsStaticMeshes() || ucode_handler_index != ucode_f3dex2 ||
+        !mShaderStack.empty() || mGfxDebugger->IsDebugging()) {
+        return false;
+    }
+    if ((mRsp->geometry_mode & G_LIGHTING) != 0) {
+        if (!CanLightStaticRuns()) {
+            return false;
+        }
+        UpdateLightCoeffs();
     }
 
     if (*cmd >= mClassicRun.first && *cmd < mClassicRun.second) {

@@ -8,7 +8,7 @@
     in vec3 aPos;
     in vec2 aUv;
     in vec4 aColor;
-    uniform vec4 uStatic[26];
+    uniform vec4 uStatic[43];
     invariant gl_Position;
 
     @for(i in 0..2)
@@ -35,6 +35,16 @@
         gl_ClipDistance[0] = gl_Position.w - gl_Position.z;
 
         vec4 shade = aColor;
+        if (uStatic[26].w > 0.5) {
+            // The colour bytes are a normal, as signed bytes. Every light is rounded down like GfxSpVertex does.
+            vec3 normal = floor(aColor.rgb * 255.0 + 0.5);
+            normal -= 256.0 * step(128.0, normal);
+            shade.rgb = uStatic[26].rgb;
+            for (int l = 0; l < int(uStatic[26].w) - 1; l++) {
+                shade.rgb = floor(shade.rgb + max(dot(normal, uStatic[27 + l].xyz), 0.0) * uStatic[35 + l].rgb);
+            }
+            shade.rgb = min(shade.rgb, 255.0) / 255.0;
+        }
         if (uStatic[5].z > 0.5) {
             float w = abs(gl_Position.w) < 0.001 ? 0.001 : gl_Position.w;
             float winv = w < 0.0 ? 32767.0 : 1.0 / w;

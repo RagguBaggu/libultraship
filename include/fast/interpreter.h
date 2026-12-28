@@ -488,6 +488,8 @@ class Interpreter {
     // pointer and dropped with the texture cache. Safe for ports whose display
     // lists carry stable path pointers; off by default.
     void SetResolvedResourceCacheEnabled(bool enabled);
+    void UpdateLightCoeffs();
+    bool CanLightStaticRuns() const;
 
     void GfxSpMatrix(uint8_t params, const int32_t* addr);
     void GfxSpPopMatrix(uint32_t count);

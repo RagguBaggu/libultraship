@@ -21,8 +21,10 @@ struct StaticMeshVertex {
     uint8_t color[4];
 };
 
+constexpr int MAX_STATIC_MESH_LIGHTS = 8;
+
 // What the static vertex shader needs for one draw. The shaders read this as an array of float4: keep the layout
-// in step with o_static in shaders/opengl/default.shader.glsl and shaders/directx/default.shader.hlsl.
+// in step with uStatic in shaders/opengl/default.shader.glsl and static_mesh in shaders/directx/default.shader.hlsl.
 struct StaticMeshConstants {
     float clip[4][4];   // clip x, y, z and w, each as dot(float4(pos, 1), clip[i])
     float fogZ[4];      // clip z before any change of range, for the fog
@@ -33,8 +35,11 @@ struct StaticMeshConstants {
     float texClamp[2][4];   // per texture: s, t
     float input[7][4];      // combiner inputs that are the same for the whole draw
     float inputShade[7][4]; // 1 where the input is the vertex colour instead
+    float ambient[4];       // 0 to 255; 1 + number of lights, or 0 if the vertices carry colours instead of normals
+    float lightDir[MAX_STATIC_MESH_LIGHTS][4];   // in model space, scaled for normals from -128 to 127
+    float lightColor[MAX_STATIC_MESH_LIGHTS][4]; // 0 to 255
 };
-static_assert(sizeof(StaticMeshConstants) == 26 * 4 * sizeof(float));
+static_assert(sizeof(StaticMeshConstants) == 43 * 4 * sizeof(float));
 
 enum class StaticMeshCull { None, Front, Back };
 

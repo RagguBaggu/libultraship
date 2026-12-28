@@ -174,7 +174,7 @@ PSInput VSMain(
 // Meshes kept on the graphics card: does what the interpreter otherwise does for every vertex on the CPU.
 // The constants are StaticMeshConstants from gfx_rendering_api.h.
 cbuffer StaticMeshCB : register(b4) {
-    float4 static_mesh[26];
+    float4 static_mesh[43];
 }
 
 struct StaticVSOutput {
@@ -192,6 +192,16 @@ StaticVSOutput VSStatic(float3 aPos : POSITION, float2 aUv : TEXCOORD0, float4 a
     result.far_clip = clip.w - clip.z;
 
     float4 shade = aColor;
+    if (static_mesh[26].w > 0.5) {
+        // The colour bytes are a normal, as signed bytes. Every light is rounded down like GfxSpVertex does.
+        float3 normal = floor(aColor.rgb * 255.0 + 0.5);
+        normal -= 256.0 * step(128.0, normal);
+        shade.rgb = static_mesh[26].rgb;
+        for (int l = 0; l < int(static_mesh[26].w) - 1; l++) {
+            shade.rgb = floor(shade.rgb + max(dot(normal, static_mesh[27 + l].xyz), 0.0) * static_mesh[35 + l].rgb);
+        }
+        shade.rgb = min(shade.rgb, 255.0) / 255.0;
+    }
     if (static_mesh[5].z > 0.5) {
         float w = abs(clip.w) < 0.001 ? 0.001 : clip.w;
         float winv = w < 0.0 ? 32767.0 : 1.0 / w;
