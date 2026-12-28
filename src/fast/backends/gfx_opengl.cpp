@@ -705,6 +705,7 @@ bool GfxRenderingAPIOGL::SupportsStaticMeshes() {
     return mSupportsStaticMeshes;
 }
 
+// Fixed places of the static vertex shader's inputs, so that one vertex array works with every material.
 enum StaticAttribute : GLuint { STATIC_ATTRIBUTE_POS, STATIC_ATTRIBUTE_UV, STATIC_ATTRIBUTE_COLOR };
 
 uint32_t GfxRenderingAPIOGL::CreateStaticMesh(const StaticMeshVertex* vertices, size_t numVertices,
@@ -732,6 +733,7 @@ uint32_t GfxRenderingAPIOGL::CreateStaticMesh(const StaticMeshVertex* vertices, 
     glVertexAttribPointer(STATIC_ATTRIBUTE_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(StaticMeshVertex),
                           (void*)offsetof(StaticMeshVertex, color));
 
+    // DrawTriangles expects its own buffers to be bound.
     glBindVertexArray(mOpenglVao);
     glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
 
@@ -780,6 +782,7 @@ void GfxRenderingAPIOGL::DrawStaticMesh(uint32_t id, const StaticMeshConstants& 
     }
 
     ApplyDepthState();
+    // Culling is only on for this draw. In a framebuffer that is upside down the winding is the other way round.
     if (cull != StaticMeshCull::None) {
         glEnable(GL_CULL_FACE);
         glCullFace(cull == StaticMeshCull::Back ? GL_BACK : GL_FRONT);
@@ -789,6 +792,7 @@ void GfxRenderingAPIOGL::DrawStaticMesh(uint32_t id, const StaticMeshConstants& 
     glEnable(GL_CLIP_DISTANCE0);
 #endif
 
+    // Same textures and uniforms as the program it replaces for this draw, plus the constants.
     mCurrentShaderProgram = prg->staticVariant;
     glUseProgram(mCurrentShaderProgram->openglProgramId);
     SetUniforms(mCurrentShaderProgram);

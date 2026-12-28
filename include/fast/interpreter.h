@@ -374,24 +374,27 @@ struct MaskedTextureEntry {
 
 // Everything GfxSpTri1 derives from the RDP/RSP state. It only changes between runs of triangles.
 struct TriState {
-    bool valid = false;
+    bool valid = false; // false after any command that could change it, see gfx_step
     bool is_rect, use_alpha, use_fog, use_blend_color, use_grayscale;
     bool per_triangle_input; // a shader input depends on the triangle, not only on the vertex
     bool usedTextures[2];
     uint8_t numInputs;
-    uint32_t tm;
+    uint32_t tm; // which textures clamp in the shader: bit 2 * texture for s, + 1 for t
+    // The size of the loaded texture, and with a 2 that of the tile.
     uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
     uint32_t effective_tile[2];
     ColorCombiner* comb;
     GfxClipParameters clip;
-    uint64_t generation = 0;
+    uint64_t generation = 0; // counts up with every PrepareTriState, tells which packed vertices are still good
 };
 
 // Position, two textures with clamping, fog, grayscale and seven combiner inputs.
 constexpr size_t MAX_FLOATS_PER_VERTEX = 4 + 2 * 4 + 4 + 4 + 7 * 4;
 
+// A loaded vertex in the form the shader takes. Most vertices belong to several triangles, so it is made once for the
+// first of them and copied for the others.
 struct PackedVertex {
-    uint64_t generation = 0;
+    uint64_t generation = 0; // the TriState it was made for, 0 = none
     size_t len = 0;
     float data[MAX_FLOATS_PER_VERTEX];
 };
@@ -401,7 +404,7 @@ struct StaticRun {
     uint32_t mesh = 0;           // 0: not suitable, goes through GfxSpVertex and GfxSpTri1
     const F3DGfx* end = nullptr; // the first command after the run
     float lo[3], hi[3];          // model space bounds
-    std::vector<std::pair<const F3DVtx*, size_t>> sources;
+    std::vector<std::pair<const F3DVtx*, size_t>> sources; // the vertices it was made from, to notice when they change
     std::array<const F3DVtx*, MAX_VERTICES> slots{}; // what the run leaves in the RSP vertex buffer
 };
 
@@ -488,7 +491,9 @@ class Interpreter {
     // pointer and dropped with the texture cache. Safe for ports whose display
     // lists carry stable path pointers; off by default.
     void SetResolvedResourceCacheEnabled(bool enabled);
+    // Brings current_lights_coeffs up to date. Does nothing while neither the lights nor the matrix have changed.
     void UpdateLightCoeffs();
+    // Whether the static vertex shaders can do the lighting that is set now.
     bool CanLightStaticRuns() const;
 
     void GfxSpMatrix(uint8_t params, const int32_t* addr);
@@ -554,6 +559,7 @@ class Interpreter {
     static void TransposedMatrixMul(float res[3], const float a[3], const float b[4][4]);
     static void MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]);
 
+    // GfxSpTri1 in three parts: the state (once per run), the colour behind a shader input, and the vertex itself.
     void PrepareTriState(bool isRect);
     const RGBA* SelectInputColor(uint8_t input, const RGBA& shade, float w, RGBA& tmp) const;
     size_t PackVertex(const TriState& ts, const LoadedVertex* vtx, const LoadedVertex* v1, float* out) const;
@@ -562,11 +568,13 @@ class Interpreter {
     // Draws the run of static geometry that starts at *cmd and moves *cmd past it. Returns false, with nothing done,
     // if the run has to go through GfxSpVertex and GfxSpTri1.
     bool DrawStaticRun(F3DGfx** cmd);
+    // For comparing both ways. Games switch it per draw with G_EX_STATIC_GEOMETRY instead.
     void SetStaticGeometryEnabled(bool enabled);
     size_t StaticRunCount() const {
         return mStaticRuns.size();
     }
-    // For display lists or vertices that are freed or changed in place. Can be called from any thread.
+    // For display lists or vertices that are freed or changed in place. Can be called from any thread. The resources
+    // Vertex and DisplayList report themselves when they are freed, so only code that patches them has to call it.
     static void StaticGeometryChanged(const void* data, size_t size);
     // Loads vertices that a static run skipped, for commands that use them after the run.
     void LoadSkippedVertices(uint64_t slots);
@@ -579,11 +587,11 @@ class Interpreter {
     void DropChangedStaticRuns();
     void ClearStaticRuns();
     std::unordered_map<StaticRunKey, StaticRun, StaticRunKeyHash> mStaticRuns;
-    std::array<const F3DVtx*, MAX_VERTICES> mSkippedSources{};
-    std::array<StaticRunKey, MAX_VERTICES> mSkippedRuns{};
+    std::array<const F3DVtx*, MAX_VERTICES> mSkippedSources{}; // for each skipped slot: the vertex that belongs there
+    std::array<StaticRunKey, MAX_VERTICES> mSkippedRuns{};     // and the run that skipped it
     std::pair<const F3DGfx*, const F3DGfx*> mClassicRun{}; // commands that are not to be tried again this frame
     bool mStaticGeometryEnabled = true;
-    bool mStaticRunsStale = false;
+    bool mStaticRunsStale = false; // all runs are to be dropped before the next frame
 
   public:
     RSP* mRsp;

@@ -41,9 +41,10 @@ struct ShaderProgram {
     GLint texture_filtering_location;
     uint64_t shaderId0, shaderId1;
     ShaderProgram* staticVariant = nullptr; // the same pixels, for meshes kept on the graphics card
-    GLint staticConstantsLocation = -1;
+    GLint staticConstantsLocation = -1;     // of uStatic, only in a static variant
 };
 
+// The buffers of one static mesh. The vertex array remembers the layout, so drawing only has to bind it.
 struct StaticMeshOGL {
     GLuint vao, vbo, ibo;
     GLsizei numIndices;
@@ -122,9 +123,11 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void SetUniforms(ShaderProgram* prg) const;
     std::string BuildFsShader(const CCFeatures& cc_features);
     void SetPerDrawUniforms();
+    // Parts of DrawTriangles and CreateAndLoadNewShader that static meshes need too.
     void ApplyDepthState();
     void LocateUniforms(ShaderProgram* prg, const CCFeatures& cc_features) const;
     void SetSamplerUniforms(ShaderProgram* prg) const;
+    // The program with the same fragment shader and the static vertex shader.
     ShaderProgram* CreateStaticVariant(ShaderProgram* prg);
 
     std::vector<TextureInfo> textures;

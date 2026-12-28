@@ -830,6 +830,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
     mContext->Draw(buf_vbo_num_tris * 3, 0);
 }
 
+// VSStatic is compiled for shader model 4.0, which needs feature level 10.0.
 bool GfxRenderingAPIDX11::SupportsStaticMeshes() {
     return mFeatureLevel >= D3D_FEATURE_LEVEL_10_0;
 }
@@ -839,6 +840,7 @@ uint32_t GfxRenderingAPIDX11::CreateStaticMesh(const StaticMeshVertex* vertices,
     StaticMeshD3D11 mesh;
     mesh.num_indices = (UINT)numIndices;
 
+    // Immutable: the contents are given once and never change, which lets the driver keep them in video memory.
     const auto create = [this](const void* data, size_t size, UINT bind_flags, ID3D11Buffer** buffer) {
         D3D11_BUFFER_DESC desc;
         ZeroMemory(&desc, sizeof(D3D11_BUFFER_DESC));
@@ -867,6 +869,7 @@ void GfxRenderingAPIDX11::CreateStaticVertexShader(ShaderProgramD3D11* prg) {
     CCFeatures cc_features;
     gfx_cc_get_features(prg->shader_id0, prg->shader_id1, &cc_features);
     size_t numFloats;
+    // The same source as the pixel shader of prg, so what VSStatic returns fits what that pixel shader takes.
     const std::string source = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
                                                                 mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
 
@@ -901,6 +904,7 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
     ApplyDrawState();
     ApplyBlendState();
     if (cull != StaticMeshCull::None) {
+        // The current rasterizer state with culling added. Made again after ApplyDrawState has replaced that state.
         auto& state = mCulledRasterizerStates[cull == StaticMeshCull::Back ? 1 : 0];
         if (state == nullptr) {
             D3D11_RASTERIZER_DESC desc;

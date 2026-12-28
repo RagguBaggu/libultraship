@@ -70,6 +70,7 @@ struct ShaderProgramD3D11 {
     bool usedTextures[SHADER_MAX_TEXTURES];
 };
 
+// The buffers of one static mesh.
 struct StaticMeshD3D11 {
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer;
     Microsoft::WRL::ComPtr<ID3D11Buffer> index_buffer;
@@ -142,8 +143,11 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
   private:
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
+    // Parts of DrawTriangles that static meshes need too: depth, rasterizer, textures, samplers and constants, and
+    // blending.
     void ApplyDrawState();
     void ApplyBlendState();
+    // Compiles VSStatic for the material of prg, the first time a static mesh uses it.
     void CreateStaticVertexShader(ShaderProgramD3D11* prg);
 
     HMODULE mDX11Module;

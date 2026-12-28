@@ -1594,6 +1594,7 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
 }
 
 // Turns the lights into model space, if they or the matrix changed since the last time.
+// Turns the directions of the lights into model space after the lights or the matrix have changed.
 void Interpreter::UpdateLightCoeffs() {
     if (!mRsp->lights_changed) {
         return;
@@ -1617,11 +1618,12 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
     const uint32_t geometry_mode = mRsp->geometry_mode;
     const float fog_mul = mRsp->fog_mul, fog_offset = mRsp->fog_offset;
     const uint16_t scale_s = mRsp->texture_scaling_factor.s, scale_t = mRsp->texture_scaling_factor.t;
+    // These slots are loaded now, so what a static run would have left in them doesn't matter any more.
     if (mSkippedVertices != 0 && n_vertices != 0) {
         mSkippedVertices &= ~(~0ull >> (MAX_VERTICES - std::min<size_t>(n_vertices, MAX_VERTICES)) << dest_index);
     }
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
-        mPackedVertices[dest_index].generation = 0;
+        mPackedVertices[dest_index].generation = 0; // a new vertex, so its packed form is out of date
         const F3DVtx_t* v = &vertices[i].v;
         const F3DVtx_tn* vn = &vertices[i].n;
         struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
@@ -1810,6 +1812,9 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     mPackedVertices[vtx_idx].generation = 0;
 }
 
+// Works out everything a triangle needs from the RDP and RSP state, and passes changes on to the backend: depth, decal
+// mode, viewport, scissor, textures, samplers, shader and blending. This used to be the first part of GfxSpTri1 and ran
+// for every triangle. Now it runs once after the state may have changed (see gfx_step).
 void Interpreter::PrepareTriState(bool is_rect) {
     TriState& ts = mTriState;
     // depth_test is set when the fragment has a depth value to compare (either from vertex Z via
@@ -2150,6 +2155,8 @@ const RGBA* Interpreter::SelectInputColor(uint8_t input, const RGBA& shade, floa
     }
 }
 
+// Writes one vertex in the layout the current shader expects, and returns the number of floats. v1 is the first vertex
+// of the triangle, which one of the shader inputs depends on (see per_triangle_input).
 size_t Interpreter::PackVertex(const TriState& ts, const LoadedVertex* vtx, const LoadedVertex* v1, float* out) const {
     size_t len = 0;
     float z = vtx->z, w = vtx->w;
@@ -3750,6 +3757,7 @@ static F3DVtx* ResolveHashVertices(F3DGfx* cmd) {
 
 bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = sHotInstance;
+    // True means that the whole run is drawn and cmd0 already points behind it.
     if ((gfx->mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0 && gfx->DrawStaticRun(cmd0)) {
         return true;
     }
@@ -3786,13 +3794,26 @@ bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
 
 // ---- Static geometry -------------------------------------------------------------------------------------------
 //
+// The longer explanation is in docs/STATIC_GEOMETRY.md. In short:
+//
 // Rooms are drawn from display lists that never change. Under G_EX_STATIC_GEOMETRY each run of vertex loads and
 // triangles between two state changes is uploaded once, in model space, and drawn with a single call from then on.
 // The commands in between still run every frame, so animated textures, colours and matrices keep working.
 //
-// The processor and the graphics card round depth a little differently, so layers that lie exactly on each other only
-// stay in order if both are drawn the same way. That is why even the smallest run is kept.
+//   gfx_vtx_*_handler_custom   a run always starts with a vertex load, so these ask DrawStaticRun first
+//   DrawStaticRun              finds the run in mStaticRuns, or has it built, and draws it
+//   BuildStaticRun             reads the commands of the run and uploads its mesh, once
+//   FillStaticConstants        collects the matrix, lights, fog, colours and texture scales of this frame
+//   LoadSkippedVertices        for the rare triangle that uses a vertex from an earlier run
+//   DropChangedStaticRuns      frees runs whose resources were unloaded or patched, at the start of a frame
+//
+// Whatever does not fit returns false from DrawStaticRun and takes the usual way through GfxSpVertex and GfxSpTri1.
+//
+// The CPU and the GPU round depth a little differently, so layers that lie exactly on each other only stay in order if
+// both are drawn the same way. That is why even the smallest run is kept on the GPU.
 
+// Memory that was freed or changed since the last frame, as begin and end addresses. Resources can be freed on other
+// threads, but meshes can only be freed on the render thread, so the ranges wait here for DropChangedStaticRuns.
 static std::mutex sChangedMutex;
 static std::vector<std::pair<uintptr_t, uintptr_t>> sChangedRanges;
 static std::atomic<bool> sTrackChanges = false; // set once there is anything to drop
@@ -3804,6 +3825,7 @@ void Interpreter::StaticGeometryChanged(const void* data, size_t size) {
     }
 }
 
+// Off: every run takes the usual way. The meshes stay, so switching back costs nothing.
 void Interpreter::SetStaticGeometryEnabled(bool enabled) {
     mStaticGeometryEnabled = enabled;
 }
@@ -3817,6 +3839,8 @@ void Interpreter::ClearStaticRuns() {
     mStaticRuns.clear();
 }
 
+// Called at the start of a frame. A run is dropped if its commands or any of its vertices lie in memory that was
+// reported. This has to happen before the next lookup: new resources may reuse the same addresses, which are the key.
 void Interpreter::DropChangedStaticRuns() {
     std::vector<std::pair<uintptr_t, uintptr_t>> changed;
     {
@@ -3855,13 +3879,18 @@ void Interpreter::DropChangedStaticRuns() {
     }
 }
 
+// Reads the run that starts at cmd and uploads it. It ends at the first command that is neither a vertex load nor a
+// triangle, which is where the state could change. The vertices stay as they are in the resource: position in model
+// space, colour or normal, and texture coordinates after the RSP texture scale. Everything that depends on the frame is
+// left to the vertex shader.
 StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
     StaticRun run;
     std::vector<StaticMeshVertex> vertices;
     std::vector<uint32_t> indices;
-    std::array<uint32_t, MAX_VERTICES> slot_index{};
+    std::array<uint32_t, MAX_VERTICES> slot_index{}; // for each slot of the RSP vertex buffer: its place in vertices
     bool suitable = true;
 
+    // One vertex load. A slot can be loaded several times in a run, so every load adds new vertices.
     const auto load = [&](size_t count, size_t dest, const F3DVtx* source) {
         if (source == nullptr || dest + count > MAX_VERTICES) {
             suitable = false;
@@ -3880,6 +3909,7 @@ StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
                                  { v.cn[0], v.cn[1], v.cn[2], v.cn[3] } });
         }
     };
+    // One triangle, given by its three slots.
     const auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {
         for (uint32_t slot : { a, b, c }) {
             if (slot >= MAX_VERTICES || run.slots[slot] == nullptr) {
@@ -3925,6 +3955,7 @@ StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
         return run;
     }
 
+    // The bounds let DrawStaticRun skip runs that are out of view.
     std::fill(std::begin(run.lo), std::end(run.lo), std::numeric_limits<float>::max());
     std::fill(std::begin(run.hi), std::end(run.hi), std::numeric_limits<float>::lowest());
     for (const StaticMeshVertex& v : vertices) {
@@ -3937,9 +3968,13 @@ StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
     return run;
 }
 
-// The parts of GfxSpVertex and PackVertex that are the same for every vertex of a draw.
+// The parts of GfxSpVertex and PackVertex that are the same for every vertex of a draw. The static vertex shaders do
+// the rest with them, so a change to the formulas in those two functions has to be made here and in the shaders too.
 void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
     const TriState& ts = mTriState;
+
+    // The matrix, turned so that the shader needs one dot product for each of x, y, z and w. The aspect ratio, a
+    // flipped framebuffer and the depth range of the backend are already in it.
     const float aspect = AdjXForAspectRatio(1.0f);
     for (int i = 0; i < 4; i++) {
         const float* row = mRsp->MP_matrix[i];
@@ -3956,6 +3991,8 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
         out[2] = color.b / 255.0f;
         out[3] = color.a / 255.0f;
     };
+
+    // Fog: with G_FOG the RSP replaces the alpha of each vertex by its fog value.
     const bool alpha_from_fog = (mRsp->geometry_mode & G_FOG) != 0;
     c.fogParams[0] = mRsp->fog_mul;
     c.fogParams[1] = mRsp->fog_offset;
@@ -3965,6 +4002,8 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
     c.fogColor[3] = mRdp->fog_color.a / 255.0f;
     set(c.grayscale, mRdp->grayscale_color);
 
+    // Texture coordinates: tile shift, tile offset and texture size of PackVertex as one scale and one offset. They can
+    // change every frame (scrolling water), which is why they are not part of the mesh.
     for (int t = 0; t < 2; t++) {
         if (!ts.usedTextures[t]) {
             continue;
@@ -3983,6 +4022,7 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
         c.texClamp[t][1] = (ts.tex_height2[t] - 0.5f) / ts.tex_height[t];
     }
 
+    // Lights: the last one is the ambient light. Their directions are in model space already (UpdateLightCoeffs).
     if ((mRsp->geometry_mode & G_LIGHTING) != 0) {
         const int num_lights = mRsp->current_num_lights - 1;
         const auto set_color = [](float out[4], const F3DLight& light) {
@@ -4000,6 +4040,9 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
         }
     }
 
+    // Inputs of the colour combiner: the shader works out input + inputShade * shade. An input is either the same for
+    // the whole draw (primitive colour, environment colour, ...) or the shade of the vertex, separately for colour
+    // (k = 0) and alpha (k = 1). SelectInputColor returns the address of this dummy for shade.
     const RGBA shade{};
     for (int j = 0; j < ts.numInputs; j++) {
         for (int k = 0; k < 1 + (ts.use_alpha ? 1 : 0); k++) {
@@ -4021,7 +4064,8 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
     }
 }
 
-// The static vertex shaders know directional lights, which is all that rooms use.
+// The static vertex shaders know directional lights, which is all that rooms use. Point lights of the microcode,
+// texture coordinates made from normals and more than eight lights take the usual way.
 bool Interpreter::CanLightStaticRuns() const {
     const int num_lights = mRsp->current_num_lights - 1;
     if ((mRsp->geometry_mode & G_TEXTURE_GEN) != 0 || num_lights < 0 || num_lights > MAX_STATIC_MESH_LIGHTS) {
@@ -4049,6 +4093,8 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         return false; // inside a run that was turned down below
     }
 
+    // Runs are looked up by the address of their first command. Resources keep their address until they are freed, and
+    // then DropChangedStaticRuns has removed their runs.
     const StaticRunKey key = { *cmd, (uint32_t)mRsp->texture_scaling_factor.s << 16 | mRsp->texture_scaling_factor.t };
     auto it = mStaticRuns.find(key);
     if (it == mStaticRuns.end()) {
@@ -4057,6 +4103,7 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     }
     const StaticRun& run = it->second;
     if (run.mesh == 0) {
+        // Not suitable. Remember how far it goes, so that its other vertex loads don't start runs of their own.
         mClassicRun = { *cmd, run.end };
         return false;
     }
@@ -4077,8 +4124,10 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
                    (c[2] > c[3] ? 32 : 0);
     }
 
+    // Draw it, unless it is out of view or culls both sides.
     const uint32_t cull = mRsp->geometry_mode & get_attr(CULL_BOTH);
     if (outside == 0 && (cull == 0 || cull != get_attr(CULL_BOTH))) {
+        // Selects shader, textures, samplers, depth and blend state as for any triangle.
         if (!mTriState.valid) {
             PrepareTriState(false);
         }
@@ -4099,6 +4148,8 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         mRapi->DrawStaticMesh(run.mesh, constants, mesh_cull);
     }
 
+    // The commands of the run are skipped, so the RSP vertex buffer doesn't hold its vertices. Note where they are, in
+    // case a later triangle uses one of them.
     for (size_t i = 0; i < MAX_VERTICES; i++) {
         if (run.slots[i] != nullptr) {
             mSkippedVertices |= 1ull << i;
@@ -4110,6 +4161,9 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     return true;
 }
 
+// A display list may load vertices, change the state and then draw triangles with them. If a static run skipped the
+// load, it is made up for here, with the state of now instead of the state of then. That can be wrong for one frame, so
+// the run is not kept on the GPU any more and loads its vertices itself from the next frame on.
 void Interpreter::LoadSkippedVertices(uint64_t slots) {
     slots &= mSkippedVertices;
     for (size_t i = 0; slots != 0; i++, slots >>= 1) {
@@ -4117,7 +4171,6 @@ void Interpreter::LoadSkippedVertices(uint64_t slots) {
             continue;
         }
         GfxSpVertex(1, i, mSkippedSources[i]);
-        // The state may have changed since the vertex was loaded. From now on this run is not skipped.
         auto it = mStaticRuns.find(mSkippedRuns[i]);
         if (it != mStaticRuns.end() && it->second.mesh != 0) {
             mRapi->DeleteStaticMesh(it->second.mesh);
@@ -5350,7 +5403,8 @@ static void gfx_step() {
     }
 #endif
 
-    // Only vertex loads and triangles leave the state behind mTriState alone.
+    // Only vertex loads and triangles leave the state behind mTriState alone, so any other command invalidates it. This
+    // is what makes a run: PrepareTriState is only called again for the first triangle after such a command.
     if (ucode_handler_index != ucode_f3dex2 ||
         (opcode != F3DEX2_G_VTX && opcode != F3DEX2_G_TRI1 && opcode != F3DEX2_G_TRI2 && opcode != OTR_G_VTX_OTR_HASH &&
          opcode != OTR_G_VTX_OTR_FILEPATH && opcode != OTR_G_TRI1_OTR)) {

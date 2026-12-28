@@ -14,11 +14,14 @@ struct GfxClipParameters {
     bool invertY;
 };
 
+// Static meshes: geometry that is uploaded once and then drawn with one call per frame. The interpreter decides what
+// becomes a mesh (see DrawStaticRun and docs/STATIC_GEOMETRY.md), the backend keeps the buffers and draws them.
+
 // A vertex of a mesh that stays on the graphics card, in model space.
 struct StaticMeshVertex {
     float pos[3];
     float uv[2]; // N64 texture coordinates, after the RSP texture scale
-    uint8_t color[4];
+    uint8_t color[4]; // red, green, blue and alpha, or with G_LIGHTING a normal in the first three as signed bytes
 };
 
 constexpr int MAX_STATIC_MESH_LIGHTS = 8;
@@ -41,6 +44,7 @@ struct StaticMeshConstants {
 };
 static_assert(sizeof(StaticMeshConstants) == 43 * 4 * sizeof(float));
 
+// Which side is left out. The interpreter otherwise does this itself for each triangle.
 enum class StaticMeshCull { None, Front, Back };
 
 enum FilteringMode { FILTER_THREE_POINT, FILTER_LINEAR, FILTER_NONE };

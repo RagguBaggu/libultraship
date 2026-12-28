@@ -5,6 +5,10 @@
 @if(STATIC_VERTEX_SHADER)
     // Meshes kept on the graphics card: does what the interpreter otherwise does for every vertex on the CPU.
     // The constants are StaticMeshConstants from gfx_rendering_api.h.
+    // Where the constants are, in vec4s:
+    //    0 clip x, y, z, w        4 fog z                 5 fog parameters       6 fog colour
+    //    7 grayscale              8 texture scale, offset 10 texture clamp       12 combiner inputs
+    //   19 inputs that are shade 26 ambient light         27 light directions    35 light colours
     in vec3 aPos;
     in vec2 aUv;
     in vec4 aColor;

@@ -173,6 +173,10 @@ PSInput VSMain(
 
 // Meshes kept on the graphics card: does what the interpreter otherwise does for every vertex on the CPU.
 // The constants are StaticMeshConstants from gfx_rendering_api.h.
+// Where the constants are, in float4s:
+//    0 clip x, y, z, w        4 fog z                 5 fog parameters       6 fog colour
+//    7 grayscale              8 texture scale, offset 10 texture clamp       12 combiner inputs
+//   19 inputs that are shade 26 ambient light         27 light directions    35 light colours
 cbuffer StaticMeshCB : register(b4) {
     float4 static_mesh[43];
 }
