@@ -2,7 +2,63 @@
 
 @{GLSL_VERSION}
 
-@if(VERTEX_SHADER)
+@if(STATIC_VERTEX_SHADER)
+    // Meshes kept on the graphics card: does what the interpreter otherwise does for every vertex on the CPU.
+    // The constants are StaticMeshConstants from gfx_rendering_api.h.
+    in vec3 aPos;
+    in vec2 aUv;
+    in vec4 aColor;
+    uniform vec4 uStatic[26];
+    invariant gl_Position;
+
+    @for(i in 0..2)
+        @if(o_textures[i])
+            out vec2 vTexCoord@{i};
+            @if(o_clamp[i][0]) out float vTexClampS@{i};
+            @if(o_clamp[i][1]) out float vTexClampT@{i};
+        @end
+    @end
+    @if(o_fog) out vec4 vFog;
+    @if(o_grayscale) out vec4 vGrayscaleColor;
+    @for(i in 0..o_inputs)
+        @if(o_alpha)
+            out vec4 vInput@{i + 1};
+        @else
+            out vec3 vInput@{i + 1};
+        @end
+    @end
+
+    void main() {
+        vec4 pos = vec4(aPos, 1.0);
+        gl_Position = vec4(dot(pos, uStatic[0]), dot(pos, uStatic[1]), dot(pos, uStatic[2]), dot(pos, uStatic[3]));
+        // Depth is clamped rather than clipped, so what lies behind the far plane is left out here.
+        gl_ClipDistance[0] = gl_Position.w - gl_Position.z;
+
+        vec4 shade = aColor;
+        if (uStatic[5].z > 0.5) {
+            float w = abs(gl_Position.w) < 0.001 ? 0.001 : gl_Position.w;
+            float winv = w < 0.0 ? 32767.0 : 1.0 / w;
+            shade.a = floor(clamp(dot(pos, uStatic[4]) * winv * uStatic[5].x + uStatic[5].y, 0.0, 255.0)) / 255.0;
+        }
+
+        @for(i in 0..2)
+            @if(o_textures[i])
+                vTexCoord@{i} = aUv * uStatic[@{8 + i}].xy + uStatic[@{8 + i}].zw;
+                @if(o_clamp[i][0]) vTexClampS@{i} = uStatic[@{10 + i}].x;
+                @if(o_clamp[i][1]) vTexClampT@{i} = uStatic[@{10 + i}].y;
+            @end
+        @end
+        @if(o_fog) vFog = vec4(uStatic[6].rgb, uStatic[5].w > 0.5 ? shade.a : uStatic[6].a);
+        @if(o_grayscale) vGrayscaleColor = uStatic[7];
+        @for(i in 0..o_inputs)
+            @if(o_alpha)
+                vInput@{i + 1} = uStatic[@{12 + i}] + uStatic[@{19 + i}] * shade;
+            @else
+                vInput@{i + 1} = uStatic[@{12 + i}].rgb + uStatic[@{19 + i}].rgb * shade.rgb;
+            @end
+        @end
+    }
+@elseif(VERTEX_SHADER)
     @{attr} vec4 aVtxPos;
 
     @for(i in 0..2)

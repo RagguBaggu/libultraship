@@ -7,6 +7,8 @@
 #include <list>
 #include <cstddef>
 #include <vector>
+#include <array>
+#include <utility>
 #include <stack>
 #include <string>
 #include <string_view>
@@ -394,6 +396,27 @@ struct PackedVertex {
     float data[MAX_FLOATS_PER_VERTEX];
 };
 
+// A run of vertex loads and triangles from a display list under G_EX_STATIC_GEOMETRY, kept on the graphics card.
+struct StaticRun {
+    uint32_t mesh = 0;           // 0: not suitable, goes through GfxSpVertex and GfxSpTri1
+    const F3DGfx* end = nullptr; // the first command after the run
+    float lo[3], hi[3];          // model space bounds
+    std::vector<std::pair<const F3DVtx*, size_t>> sources;
+    std::array<const F3DVtx*, MAX_VERTICES> slots{}; // what the run leaves in the RSP vertex buffer
+};
+
+// The texture scale is part of the key because it is applied before the vertices are stored.
+struct StaticRunKey {
+    const F3DGfx* start;
+    uint32_t textureScale;
+    bool operator==(const StaticRunKey&) const = default;
+};
+struct StaticRunKeyHash {
+    size_t operator()(const StaticRunKey& key) const {
+        return std::hash<const void*>{}(key.start) ^ (size_t)key.textureScale * 0x9E3779B97F4A7C15ull;
+    }
+};
+
 class Interpreter {
   public:
     Interpreter();
@@ -530,10 +553,37 @@ class Interpreter {
     static void MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]);
 
     void PrepareTriState(bool isRect);
+    const RGBA* SelectInputColor(uint8_t input, const RGBA& shade, float w, RGBA& tmp) const;
     size_t PackVertex(const TriState& ts, const LoadedVertex* vtx, const LoadedVertex* v1, float* out) const;
     TriState mTriState;
+
+    // Draws the run of static geometry that starts at *cmd and moves *cmd past it. Returns false, with nothing done,
+    // if the run has to go through GfxSpVertex and GfxSpTri1.
+    bool DrawStaticRun(F3DGfx** cmd);
+    void SetStaticGeometryEnabled(bool enabled);
+    size_t StaticRunCount() const {
+        return mStaticRuns.size();
+    }
+    // For display lists or vertices that are freed or changed in place. Can be called from any thread.
+    static void StaticGeometryChanged(const void* data, size_t size);
+    // Loads vertices that a static run skipped, for commands that use them after the run.
+    void LoadSkippedVertices(uint64_t slots);
+    uint64_t mSkippedVertices = 0; // one bit per slot of the RSP vertex buffer
     PackedVertex mPackedVertices[MAX_VERTICES + 4];
 
+  private:
+    StaticRun BuildStaticRun(F3DGfx* cmd);
+    void FillStaticConstants(StaticMeshConstants& c) const;
+    void DropChangedStaticRuns();
+    void ClearStaticRuns();
+    std::unordered_map<StaticRunKey, StaticRun, StaticRunKeyHash> mStaticRuns;
+    std::array<const F3DVtx*, MAX_VERTICES> mSkippedSources{};
+    std::array<StaticRunKey, MAX_VERTICES> mSkippedRuns{};
+    std::pair<const F3DGfx*, const F3DGfx*> mClassicRun{}; // commands that are not to be tried again this frame
+    bool mStaticGeometryEnabled = true;
+    bool mStaticRunsStale = false;
+
+  public:
     RSP* mRsp;
     RDP* mRdp;
     RenderingState mRenderingState{};

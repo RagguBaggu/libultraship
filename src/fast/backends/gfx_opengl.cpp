@@ -240,6 +240,7 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
     prism::Processor processor;
     prism::ContextItems mContext = {
         { "VERTEX_SHADER", false },
+        { "STATIC_VERTEX_SHADER", false },
         { "o_c", M_ARRAY(cc_features.c, int, 2, 2, 4) },
         { "o_alpha", cc_features.opt_alpha },
         { "o_fog", cc_features.opt_fog },
@@ -340,10 +341,11 @@ static prism::ContextTypes* UpdateFloats(prism::ContextTypes* _, prism::ContextT
     return nullptr;
 }
 
-static std::string BuildVsShader(const CCFeatures& cc_features) {
+static std::string BuildVsShader(const CCFeatures& cc_features, bool is_static = false) {
     numFloats = 4;
     prism::Processor processor;
-    prism::ContextItems mContext = { { "VERTEX_SHADER", true },
+    prism::ContextItems mContext = { { "VERTEX_SHADER", !is_static },
+                                     { "STATIC_VERTEX_SHADER", is_static },
                                      { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
                                      { "o_clamp", M_ARRAY(cc_features.clamp, bool, 2, 2) },
                                      { "o_fog", cc_features.opt_fog },
@@ -362,7 +364,8 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
                                      { "out", "out" },
                                      { "opengles", true }
 #else
-                                     { "GLSL_VERSION", "#version 110" },
+                                     // gl_ClipDistance needs 130
+                                     { "GLSL_VERSION", is_static ? "#version 130" : "#version 110" },
                                      { "attr", "attribute" },
                                      { "out", "varying" },
                                      { "opengles", false }
@@ -401,6 +404,54 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
 
 void GfxRenderingAPIOGL::ClearShaderCache() {
     mShaderProgramPool.clear();
+    mStaticShaderProgramPool.clear();
+}
+
+static GLuint CompileShader(GLenum type, const std::string& source) {
+    const GLchar* text = source.data();
+    const GLint length = (GLint)source.size();
+    GLint success;
+
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &text, &length);
+    glCompileShader(shader);
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        GLint max_length = 0;
+        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &max_length);
+        char error_log[1024];
+        fprintf(stderr, "%s shader compilation failed\n", type == GL_VERTEX_SHADER ? "Vertex" : "Fragment");
+        glGetShaderInfoLog(shader, sizeof(error_log), &max_length, &error_log[0]);
+        fprintf(stderr, "%s\n", &error_log[0]);
+        abort();
+    }
+    return shader;
+}
+
+void GfxRenderingAPIOGL::LocateUniforms(ShaderProgram* prg, const CCFeatures& cc_features) const {
+    const GLuint shader_program = prg->openglProgramId;
+    prg->usedTextures[0] = cc_features.usedTextures[0];
+    prg->usedTextures[1] = cc_features.usedTextures[1];
+    prg->usedTextures[2] = cc_features.used_masks[0];
+    prg->usedTextures[3] = cc_features.used_masks[1];
+    prg->usedTextures[4] = cc_features.used_blend[0];
+    prg->usedTextures[5] = cc_features.used_blend[1];
+    prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");
+    prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
+    prg->prim_depth_location = glGetUniformLocation(shader_program, "prim_depth");
+    prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");
+    prg->texture_height_location = glGetUniformLocation(shader_program, "texture_height");
+    prg->texture_filtering_location = glGetUniformLocation(shader_program, "texture_filtering");
+}
+
+void GfxRenderingAPIOGL::SetSamplerUniforms(ShaderProgram* prg) const {
+    static const char* names[SHADER_MAX_TEXTURES] = { "uTex0",     "uTex1",      "uTexMask0",
+                                                      "uTexMask1", "uTexBlend0", "uTexBlend1" };
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        if (prg->usedTextures[i]) {
+            glUniform1i(glGetUniformLocation(prg->openglProgramId, names[i]), i);
+        }
+    }
 }
 
 ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, uint64_t shader_id1) {
@@ -408,41 +459,10 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
     const auto fs_buf = BuildFsShader(cc_features);
     const auto vs_buf = BuildVsShader(cc_features);
-    const GLchar* sources[2] = { vs_buf.data(), fs_buf.data() };
-    const GLint lengths[2] = { (GLint)vs_buf.size(), (GLint)fs_buf.size() };
-    GLint success;
-
-    GLuint vertex_shader = glCreateShader(GL_VERTEX_SHADER);
-    glShaderSource(vertex_shader, 1, &sources[0], &lengths[0]);
-    glCompileShader(vertex_shader);
-    glGetShaderiv(vertex_shader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        GLint max_length = 0;
-        glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &max_length);
-        char error_log[1024];
-        // fprintf(stderr, "Vertex shader compilation failed\n");
-        glGetShaderInfoLog(vertex_shader, max_length, &max_length, &error_log[0]);
-        // fprintf(stderr, "%s\n", &error_log[0]);
-        abort();
-    }
-
-    GLuint fragment_shader = glCreateShader(GL_FRAGMENT_SHADER);
-    glShaderSource(fragment_shader, 1, &sources[1], &lengths[1]);
-    glCompileShader(fragment_shader);
-    glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        GLint max_length = 0;
-        glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &max_length);
-        char error_log[1024];
-        fprintf(stderr, "Fragment shader compilation failed\n");
-        glGetShaderInfoLog(fragment_shader, max_length, &max_length, &error_log[0]);
-        fprintf(stderr, "%s\n", &error_log[0]);
-        abort();
-    }
 
     GLuint shader_program = glCreateProgram();
-    glAttachShader(shader_program, vertex_shader);
-    glAttachShader(shader_program, fragment_shader);
+    glAttachShader(shader_program, CompileShader(GL_VERTEX_SHADER, vs_buf));
+    glAttachShader(shader_program, CompileShader(GL_FRAGMENT_SHADER, fs_buf));
     glLinkProgram(shader_program);
 
     size_t cnt = 0;
@@ -493,48 +513,17 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
 
     prg->openglProgramId = shader_program;
     prg->numInputs = cc_features.numInputs;
-    prg->usedTextures[0] = cc_features.usedTextures[0];
-    prg->usedTextures[1] = cc_features.usedTextures[1];
-    prg->usedTextures[2] = cc_features.used_masks[0];
-    prg->usedTextures[3] = cc_features.used_masks[1];
-    prg->usedTextures[4] = cc_features.used_blend[0];
-    prg->usedTextures[5] = cc_features.used_blend[1];
     prg->numFloats = numFloats;
     prg->numAttribs = cnt;
 
-    prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");
-    prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
-    prg->prim_depth_location = glGetUniformLocation(shader_program, "prim_depth");
-    prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");
-    prg->texture_height_location = glGetUniformLocation(shader_program, "texture_height");
-    prg->texture_filtering_location = glGetUniformLocation(shader_program, "texture_filtering");
+    prg->shaderId0 = shader_id0;
+    prg->shaderId1 = shader_id1;
+    prg->staticVariant = nullptr;
+    LocateUniforms(prg, cc_features);
 
     LoadShader(prg);
 
-    if (cc_features.usedTextures[0]) {
-        GLint sampler_location = glGetUniformLocation(shader_program, "uTex0");
-        glUniform1i(sampler_location, 0);
-    }
-    if (cc_features.usedTextures[1]) {
-        GLint sampler_location = glGetUniformLocation(shader_program, "uTex1");
-        glUniform1i(sampler_location, 1);
-    }
-    if (cc_features.used_masks[0]) {
-        GLint sampler_location = glGetUniformLocation(shader_program, "uTexMask0");
-        glUniform1i(sampler_location, 2);
-    }
-    if (cc_features.used_masks[1]) {
-        GLint sampler_location = glGetUniformLocation(shader_program, "uTexMask1");
-        glUniform1i(sampler_location, 3);
-    }
-    if (cc_features.used_blend[0]) {
-        GLint sampler_location = glGetUniformLocation(shader_program, "uTexBlend0");
-        glUniform1i(sampler_location, 4);
-    }
-    if (cc_features.used_blend[1]) {
-        GLint sampler_location = glGetUniformLocation(shader_program, "uTexBlend1");
-        glUniform1i(sampler_location, 5);
-    }
+    SetSamplerUniforms(prg);
 
     return prg;
 }
@@ -650,7 +639,7 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
     }
 }
 
-void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+void GfxRenderingAPIOGL::ApplyDepthState() {
     // The depth function depends on the decal mode too
     if (mCurrentDepthTest != mLastDepthTest || mCurrentDepthMask != mLastDepthMask ||
         mCurrentZmodeDecal != mLastZmodeDecal) {
@@ -701,12 +690,124 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
             glDisable(GL_POLYGON_OFFSET_FILL);
         }
     }
+}
 
+void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+    ApplyDepthState();
     SetPerDrawUniforms();
 
     // printf("flushing %d tris\n", buf_vbo_num_tris);
     glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+}
+
+bool GfxRenderingAPIOGL::SupportsStaticMeshes() {
+    return mSupportsStaticMeshes;
+}
+
+enum StaticAttribute : GLuint { STATIC_ATTRIBUTE_POS, STATIC_ATTRIBUTE_UV, STATIC_ATTRIBUTE_COLOR };
+
+uint32_t GfxRenderingAPIOGL::CreateStaticMesh(const StaticMeshVertex* vertices, size_t numVertices,
+                                              const uint32_t* indices, size_t numIndices) {
+    StaticMeshOGL mesh;
+    mesh.numIndices = (GLsizei)numIndices;
+
+    glGenVertexArrays(1, &mesh.vao);
+    glGenBuffers(1, &mesh.vbo);
+    glGenBuffers(1, &mesh.ibo);
+
+    glBindVertexArray(mesh.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    glBufferData(GL_ARRAY_BUFFER, numVertices * sizeof(StaticMeshVertex), vertices, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, numIndices * sizeof(uint32_t), indices, GL_STATIC_DRAW);
+
+    glEnableVertexAttribArray(STATIC_ATTRIBUTE_POS);
+    glVertexAttribPointer(STATIC_ATTRIBUTE_POS, 3, GL_FLOAT, GL_FALSE, sizeof(StaticMeshVertex),
+                          (void*)offsetof(StaticMeshVertex, pos));
+    glEnableVertexAttribArray(STATIC_ATTRIBUTE_UV);
+    glVertexAttribPointer(STATIC_ATTRIBUTE_UV, 2, GL_FLOAT, GL_FALSE, sizeof(StaticMeshVertex),
+                          (void*)offsetof(StaticMeshVertex, uv));
+    glEnableVertexAttribArray(STATIC_ATTRIBUTE_COLOR);
+    glVertexAttribPointer(STATIC_ATTRIBUTE_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(StaticMeshVertex),
+                          (void*)offsetof(StaticMeshVertex, color));
+
+    glBindVertexArray(mOpenglVao);
+    glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+
+    const uint32_t id = mNextStaticMesh++;
+    mStaticMeshes[id] = mesh;
+    return id;
+}
+
+void GfxRenderingAPIOGL::DeleteStaticMesh(uint32_t id) {
+    auto it = mStaticMeshes.find(id);
+    if (it == mStaticMeshes.end()) {
+        return;
+    }
+    glDeleteVertexArrays(1, &it->second.vao);
+    glDeleteBuffers(1, &it->second.vbo);
+    glDeleteBuffers(1, &it->second.ibo);
+    mStaticMeshes.erase(it);
+}
+
+ShaderProgram* GfxRenderingAPIOGL::CreateStaticVariant(ShaderProgram* prg) {
+    CCFeatures cc_features;
+    gfx_cc_get_features(prg->shaderId0, prg->shaderId1, &cc_features);
+
+    GLuint shader_program = glCreateProgram();
+    glAttachShader(shader_program, CompileShader(GL_VERTEX_SHADER, BuildVsShader(cc_features, true)));
+    glAttachShader(shader_program, CompileShader(GL_FRAGMENT_SHADER, BuildFsShader(cc_features)));
+    glBindAttribLocation(shader_program, STATIC_ATTRIBUTE_POS, "aPos");
+    glBindAttribLocation(shader_program, STATIC_ATTRIBUTE_UV, "aUv");
+    glBindAttribLocation(shader_program, STATIC_ATTRIBUTE_COLOR, "aColor");
+    glLinkProgram(shader_program);
+
+    ShaderProgram* variant = &mStaticShaderProgramPool[std::make_pair(prg->shaderId0, prg->shaderId1)];
+    variant->openglProgramId = shader_program;
+    LocateUniforms(variant, cc_features);
+    variant->staticConstantsLocation = glGetUniformLocation(shader_program, "uStatic");
+    glUseProgram(shader_program);
+    SetSamplerUniforms(variant);
+    return variant;
+}
+
+void GfxRenderingAPIOGL::DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
+    const StaticMeshOGL& mesh = mStaticMeshes.at(id);
+    ShaderProgram* prg = mCurrentShaderProgram;
+    if (prg->staticVariant == nullptr) {
+        prg->staticVariant = CreateStaticVariant(prg);
+    }
+
+    ApplyDepthState();
+    if (cull != StaticMeshCull::None) {
+        glEnable(GL_CULL_FACE);
+        glCullFace(cull == StaticMeshCull::Back ? GL_BACK : GL_FRONT);
+        glFrontFace(mFrameBuffers[mCurrentFrameBuffer].invertY ? GL_CW : GL_CCW);
+    }
+#ifndef USE_OPENGLES
+    glEnable(GL_CLIP_DISTANCE0);
+#endif
+
+    mCurrentShaderProgram = prg->staticVariant;
+    glUseProgram(mCurrentShaderProgram->openglProgramId);
+    SetUniforms(mCurrentShaderProgram);
+    SetPerDrawUniforms();
+    glUniform4fv(mCurrentShaderProgram->staticConstantsLocation, sizeof(constants) / (4 * sizeof(float)),
+                 (const float*)&constants);
+
+    glBindVertexArray(mesh.vao);
+    glDrawElements(GL_TRIANGLES, mesh.numIndices, GL_UNSIGNED_INT, nullptr);
+    glBindVertexArray(mOpenglVao);
+
+#ifndef USE_OPENGLES
+    glDisable(GL_CLIP_DISTANCE0);
+#endif
+    if (cull != StaticMeshCull::None) {
+        glDisable(GL_CULL_FACE);
+    }
+    mCurrentShaderProgram = prg;
+    glUseProgram(prg->openglProgramId);
 }
 
 void GfxRenderingAPIOGL::Init() {
@@ -745,6 +846,12 @@ void GfxRenderingAPIOGL::Init() {
     mPixelDepthRbSize = 1;
 
     glGetIntegerv(GL_MAX_SAMPLES, &mMaxMsaaLevel);
+
+#ifndef USE_OPENGLES // no clip distances on gles
+    GLint major_version = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major_version); // left at 0 before OpenGL 3
+    mSupportsStaticMeshes = major_version >= 3;
+#endif
 }
 
 void GfxRenderingAPIOGL::OnResize() {

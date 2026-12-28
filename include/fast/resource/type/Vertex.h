@@ -11,6 +11,7 @@ class Vertex final : public Ship::Resource<Vtx> {
     using Resource::Resource;
 
     Vertex();
+    ~Vertex();
 
     Vtx* GetPointer() override;
     size_t GetPointerSize() override;

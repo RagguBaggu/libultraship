@@ -39,6 +39,14 @@ struct ShaderProgram {
     GLint texture_width_location;
     GLint texture_height_location;
     GLint texture_filtering_location;
+    uint64_t shaderId0, shaderId1;
+    ShaderProgram* staticVariant = nullptr; // the same pixels, for meshes kept on the graphics card
+    GLint staticConstantsLocation = -1;
+};
+
+struct StaticMeshOGL {
+    GLuint vao, vbo, ibo;
+    GLsizei numIndices;
 };
 
 struct FramebufferOGL {
@@ -79,6 +87,11 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void SetScissor(int x, int y, int width, int height) override;
     void SetUseAlpha(bool useAlpha) override;
     void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+    bool SupportsStaticMeshes() override;
+    uint32_t CreateStaticMesh(const StaticMeshVertex* vertices, size_t numVertices, const uint32_t* indices,
+                              size_t numIndices) override;
+    void DeleteStaticMesh(uint32_t id) override;
+    void DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) override;
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
@@ -109,6 +122,10 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void SetUniforms(ShaderProgram* prg) const;
     std::string BuildFsShader(const CCFeatures& cc_features);
     void SetPerDrawUniforms();
+    void ApplyDepthState();
+    void LocateUniforms(ShaderProgram* prg, const CCFeatures& cc_features) const;
+    void SetSamplerUniforms(ShaderProgram* prg) const;
+    ShaderProgram* CreateStaticVariant(ShaderProgram* prg);
 
     std::vector<TextureInfo> textures;
     GLuint mCurrentTextureIds[SHADER_MAX_TEXTURES] = {};
@@ -119,13 +136,15 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     int8_t mLastScissorEnabled = -1;
 
     std::map<std::pair<uint64_t, uint32_t>, ShaderProgram> mShaderProgramPool;
+    std::map<std::pair<uint64_t, uint32_t>, ShaderProgram> mStaticShaderProgramPool;
+    std::unordered_map<uint32_t, StaticMeshOGL> mStaticMeshes;
+    uint32_t mNextStaticMesh = 1;
+    bool mSupportsStaticMeshes = false;
     ShaderProgram* mCurrentShaderProgram;
     ShaderProgram* mLastLoadedShader = nullptr;
 
     GLuint mOpenglVbo = 0;
-#if defined(__APPLE__) || defined(USE_OPENGLES)
-    GLuint mOpenglVao;
-#endif
+    GLuint mOpenglVao = 0; // stays 0 where the default vertex array may be used
 
     uint32_t mFrameCount = 0;
 

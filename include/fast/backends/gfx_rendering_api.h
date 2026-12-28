@@ -14,6 +14,30 @@ struct GfxClipParameters {
     bool invertY;
 };
 
+// A vertex of a mesh that stays on the graphics card, in model space.
+struct StaticMeshVertex {
+    float pos[3];
+    float uv[2]; // N64 texture coordinates, after the RSP texture scale
+    uint8_t color[4];
+};
+
+// What the static vertex shader needs for one draw. The shaders read this as an array of float4: keep the layout
+// in step with o_static in shaders/opengl/default.shader.glsl and shaders/directx/default.shader.hlsl.
+struct StaticMeshConstants {
+    float clip[4][4];   // clip x, y, z and w, each as dot(float4(pos, 1), clip[i])
+    float fogZ[4];      // clip z before any change of range, for the fog
+    float fogParams[4]; // multiplier, offset, 1 = alpha comes from the fog, 1 = that alpha is the fog factor
+    float fogColor[4];
+    float grayscale[4];
+    float uv[2][4];         // per texture: scale s, t and offset s, t
+    float texClamp[2][4];   // per texture: s, t
+    float input[7][4];      // combiner inputs that are the same for the whole draw
+    float inputShade[7][4]; // 1 where the input is the vertex colour instead
+};
+static_assert(sizeof(StaticMeshConstants) == 26 * 4 * sizeof(float));
+
+enum class StaticMeshCull { None, Front, Back };
+
 enum FilteringMode { FILTER_THREE_POINT, FILTER_LINEAR, FILTER_NONE };
 
 // A hash function used to hash a: pair<float, float>
@@ -49,6 +73,22 @@ class GfxRenderingAPI {
     virtual void SetScissor(int x, int y, int width, int height) = 0;
     virtual void SetUseAlpha(bool useAlpha) = 0;
     virtual void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) = 0;
+
+    // Meshes that stay on the graphics card. A backend without support keeps these defaults, and the interpreter
+    // then sends the triangles through DrawTriangles.
+    virtual bool SupportsStaticMeshes() {
+        return false;
+    }
+    // Returns an id, never 0.
+    virtual uint32_t CreateStaticMesh(const StaticMeshVertex* vertices, size_t numVertices, const uint32_t* indices,
+                                      size_t numIndices) {
+        return 0;
+    }
+    virtual void DeleteStaticMesh(uint32_t id) {
+    }
+    // Draws with the loaded shader program, the selected textures and the current depth and blend state.
+    virtual void DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
+    }
     virtual void Init() = 0;
     virtual void OnResize() = 0;
     virtual void StartFrame() = 0;

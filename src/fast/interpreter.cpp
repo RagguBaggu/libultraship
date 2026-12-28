@@ -18,6 +18,11 @@
 #include <vector>
 #include <list>
 #include <stack>
+#include <array>
+#include <algorithm>
+#include <atomic>
+#include <limits>
+#include <mutex>
 #include "fast/resource/type/Light.h"
 #include "fast/resource/type/Vertex.h"
 
@@ -485,6 +490,8 @@ void Interpreter::TextureCacheClear() {
     mTextureCache.map.clear();
     mTextureCache.lru.clear();
     mResolvedResourceCache.clear();
+    // Other assets may be in use from now on. The meshes are freed before the next frame, on the render thread.
+    mStaticRunsStale = true;
     // Pre-allocate buckets so the map never rehashes during normal operation.
     // Rehashing invalidates all iterators, including those stored in LRU entries.
     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
@@ -1595,6 +1602,9 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
     const uint32_t geometry_mode = mRsp->geometry_mode;
     const float fog_mul = mRsp->fog_mul, fog_offset = mRsp->fog_offset;
     const uint16_t scale_s = mRsp->texture_scaling_factor.s, scale_t = mRsp->texture_scaling_factor.t;
+    if (mSkippedVertices != 0 && n_vertices != 0) {
+        mSkippedVertices &= ~(~0ull >> (MAX_VERTICES - std::min<size_t>(n_vertices, MAX_VERTICES)) << dest_index);
+    }
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
         mPackedVertices[dest_index].generation = 0;
         const F3DVtx_t* v = &vertices[i].v;
@@ -1783,6 +1793,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
 
 void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t val) {
     SUPPORT_CHECK(where == G_MWO_POINT_ST);
+    LoadSkippedVertices(1ull << vtx_idx);
 
     int16_t s = (int16_t)(val >> 16);
     int16_t t = (int16_t)val;
@@ -2065,11 +2076,72 @@ void Interpreter::PrepareTriState(bool is_rect) {
     ts.per_triangle_input = false;
     for (int j = 0; j < ts.numInputs; j++) {
         for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
-            ts.per_triangle_input |= comb->shader_input_mapping[k][j] == G_CCMUX_LOD_FRACTION;
+            ts.per_triangle_input |=
+                comb->shader_input_mapping[k][j] == G_CCMUX_LOD_FRACTION && (mRdp->other_mode_l & G_TL_LOD);
         }
     }
     ts.generation++;
     ts.valid = true;
+}
+
+// The colour behind a shader input. A colour that has to be put together goes in tmp.
+const RGBA* Interpreter::SelectInputColor(uint8_t input, const RGBA& shade, float w, RGBA& tmp) const {
+    switch (input) {
+        // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
+        // (except LOD fraction).
+        case G_CCMUX_PRIMITIVE:
+            return &mRdp->prim_color;
+        case G_CCMUX_SHADE:
+            return &shade;
+        case G_CCMUX_ENVIRONMENT:
+            return &mRdp->env_color;
+        case G_CCMUX_PRIMITIVE_ALPHA: {
+            tmp.r = tmp.g = tmp.b = mRdp->prim_color.a;
+            return &tmp;
+        }
+        case G_CCMUX_ENV_ALPHA: {
+            tmp.r = tmp.g = tmp.b = mRdp->env_color.a;
+            return &tmp;
+        }
+        case G_CCMUX_PRIM_LOD_FRAC: {
+            tmp.r = tmp.g = tmp.b = mRdp->prim_lod_fraction;
+            return &tmp;
+        }
+        case G_CCMUX_LOD_FRACTION: {
+            if (mRdp->other_mode_l & G_TL_LOD) {
+                // "Hack" that works for Bowser - Peach painting
+                float distance_frac = (w - 3000.0f) / 3000.0f;
+                if (distance_frac < 0.0f) {
+                    distance_frac = 0.0f;
+                }
+                if (distance_frac > 1.0f) {
+                    distance_frac = 1.0f;
+                }
+                tmp.r = tmp.g = tmp.b = tmp.a = distance_frac * 255.0f;
+            } else {
+                tmp.r = tmp.g = tmp.b = tmp.a = 255.0f;
+            }
+            return &tmp;
+        }
+        case G_CCMUX_KEY_CENTER:
+            return &mRdp->key_center;
+        case G_CCMUX_KEY_SCALE:
+            return &mRdp->key_scale;
+        case G_CCMUX_CONVERT_K4: {
+            tmp.r = tmp.g = tmp.b = mRdp->convert_k[4];
+            return &tmp;
+        }
+        case G_CCMUX_CONVERT_K5: {
+            tmp.r = tmp.g = tmp.b = mRdp->convert_k[5];
+            return &tmp;
+        }
+        case G_ACMUX_PRIM_LOD_FRAC:
+            tmp.a = mRdp->prim_lod_fraction;
+            return &tmp;
+        default:
+            memset(&tmp, 0, sizeof(tmp));
+            return &tmp;
+    }
 }
 
 size_t Interpreter::PackVertex(const TriState& ts, const LoadedVertex* vtx, const LoadedVertex* v1, float* out) const {
@@ -2161,75 +2233,7 @@ size_t Interpreter::PackVertex(const TriState& ts, const LoadedVertex* vtx, cons
         const RGBA* color;
         RGBA tmp;
         for (int k = 0; k < 1 + (ts.use_alpha ? 1 : 0); k++) {
-            switch (ts.comb->shader_input_mapping[k][j]) {
-                    // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
-                    // (except LOD fraction).
-                case G_CCMUX_PRIMITIVE:
-                    color = &mRdp->prim_color;
-                    break;
-                case G_CCMUX_SHADE:
-                    color = &vtx->color;
-                    break;
-                case G_CCMUX_ENVIRONMENT:
-                    color = &mRdp->env_color;
-                    break;
-                case G_CCMUX_PRIMITIVE_ALPHA: {
-                    tmp.r = tmp.g = tmp.b = mRdp->prim_color.a;
-                    color = &tmp;
-                    break;
-                }
-                case G_CCMUX_ENV_ALPHA: {
-                    tmp.r = tmp.g = tmp.b = mRdp->env_color.a;
-                    color = &tmp;
-                    break;
-                }
-                case G_CCMUX_PRIM_LOD_FRAC: {
-                    tmp.r = tmp.g = tmp.b = mRdp->prim_lod_fraction;
-                    color = &tmp;
-                    break;
-                }
-                case G_CCMUX_LOD_FRACTION: {
-                    if (mRdp->other_mode_l & G_TL_LOD) {
-                        // "Hack" that works for Bowser - Peach painting
-                        float distance_frac = (v1->w - 3000.0f) / 3000.0f;
-                        if (distance_frac < 0.0f) {
-                            distance_frac = 0.0f;
-                        }
-                        if (distance_frac > 1.0f) {
-                            distance_frac = 1.0f;
-                        }
-                        tmp.r = tmp.g = tmp.b = tmp.a = distance_frac * 255.0f;
-                    } else {
-                        tmp.r = tmp.g = tmp.b = tmp.a = 255.0f;
-                    }
-                    color = &tmp;
-                    break;
-                }
-                case G_CCMUX_KEY_CENTER:
-                    color = &mRdp->key_center;
-                    break;
-                case G_CCMUX_KEY_SCALE:
-                    color = &mRdp->key_scale;
-                    break;
-                case G_CCMUX_CONVERT_K4: {
-                    tmp.r = tmp.g = tmp.b = mRdp->convert_k[4];
-                    color = &tmp;
-                    break;
-                }
-                case G_CCMUX_CONVERT_K5: {
-                    tmp.r = tmp.g = tmp.b = mRdp->convert_k[5];
-                    color = &tmp;
-                    break;
-                }
-                case G_ACMUX_PRIM_LOD_FRAC:
-                    tmp.a = mRdp->prim_lod_fraction;
-                    color = &tmp;
-                    break;
-                default:
-                    memset(&tmp, 0, sizeof(tmp));
-                    color = &tmp;
-                    break;
-            }
+            color = SelectInputColor(ts.comb->shader_input_mapping[k][j], vtx->color, v1->w, tmp);
             if (k == 0) {
                 out[len++] = color->r / 255.0f;
                 out[len++] = color->g / 255.0f;
@@ -2255,6 +2259,10 @@ size_t Interpreter::PackVertex(const TriState& ts, const LoadedVertex* vtx, cons
 }
 
 void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
+    if (mSkippedVertices != 0 && !is_rect) {
+        LoadSkippedVertices(1ull << vtx1_idx | 1ull << vtx2_idx | 1ull << vtx3_idx);
+    }
+
     struct LoadedVertex* v1 = &mRsp->loaded_vertices[vtx1_idx];
     struct LoadedVertex* v2 = &mRsp->loaded_vertices[vtx2_idx];
     struct LoadedVertex* v3 = &mRsp->loaded_vertices[vtx3_idx];
@@ -3700,66 +3708,382 @@ bool gfx_vtx_handler_f3d(F3DGfx** cmd0) {
     return false;
 }
 
-bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+// The vertices of a G_VTX_OTR_HASH command, which takes two words. Null if the resource is missing.
+static F3DVtx* ResolveHashVertices(F3DGfx* cmd) {
     // Offset added to the start of the vertices
-    const uintptr_t offset = (*cmd0)->words.w1;
-    // This is a two-part display list command, so increment the instruction pointer so we can get the CRC64
-    // hash from the second
-    (*cmd0)++;
-    const uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
+    const uintptr_t offset = cmd[0].words.w1;
 
     // We need to know if the offset is a cached pointer or not. An offset greater than one million is not a
     // real offset, so it must be a real pointer
     if (offset > 0xFFFFF) {
-        (*cmd0)--;
-        F3DGfx* cmd = *cmd0;
-        gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (F3DVtx*)offset);
-        (*cmd0)++;
-    } else {
-        // The exported offset is a BYTE offset into the vertex resource. Its unit is that resource's own
-        // on-disk record size (16 for vanilla v0, 22 for the s32 v1 form) - never sizeof(F3DVtx), which is
-        // the padded runtime struct. Ask the resource rather than assuming.
-        auto resourceMgr = Ship::Context::GetRawInstance()->GetResourceManager();
-        auto res = resourceMgr->LoadResource(hash);
-        F3DVtx* vtx = (F3DVtx*)resourceMgr->GetResourceRawPointer(res);
+        return (F3DVtx*)offset;
+    }
 
-        if (vtx != NULL) {
-            // dynamic_cast, not static: a hash that resolved to some other resource type would otherwise be
-            // undefined behaviour. Falls back to the vanilla record size, which is what this assumed before.
-            auto vertexRes = std::dynamic_pointer_cast<Fast::Vertex>(res);
-            const uint32_t recordSize =
-                (vertexRes != nullptr && vertexRes->RecordSize != 0) ? vertexRes->RecordSize : OTR_EXPORTED_VTX_SIZE;
-            vtx += offset / recordSize;
+    // The CRC64 hash is in the second part of the command
+    const uint64_t hash = ((uint64_t)cmd[1].words.w0 << 32) + cmd[1].words.w1;
+    auto resourceMgr = Ship::Context::GetRawInstance()->GetResourceManager();
+    auto res = resourceMgr->LoadResource(hash);
+    F3DVtx* vtx = (F3DVtx*)resourceMgr->GetResourceRawPointer(res);
+    if (vtx == nullptr) {
+        return nullptr;
+    }
 
-            (*cmd0)--;
-            F3DGfx* cmd = *cmd0;
+    // The exported offset is a BYTE offset into the vertex resource. Its unit is that resource's own
+    // on-disk record size (16 for vanilla v0, 22 for the s32 v1 form) - never sizeof(F3DVtx), which is
+    // the padded runtime struct. Ask the resource rather than assuming.
+    // dynamic_cast, not static: a hash that resolved to some other resource type would otherwise be
+    // undefined behaviour. Falls back to the vanilla record size, which is what this assumed before.
+    auto vertexRes = std::dynamic_pointer_cast<Fast::Vertex>(res);
+    const uint32_t recordSize =
+        (vertexRes != nullptr && vertexRes->RecordSize != 0) ? vertexRes->RecordSize : OTR_EXPORTED_VTX_SIZE;
+    vtx += offset / recordSize;
+    // Keep the pointer in the command, so the next frame skips the lookup.
+    cmd[0].words.w1 = (uintptr_t)vtx;
+    return vtx;
+}
 
-            // TODO: WTF??
-            cmd->words.w1 = (uintptr_t)vtx;
+bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
+    Interpreter* gfx = sHotInstance;
+    if ((gfx->mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0 && gfx->DrawStaticRun(cmd0)) {
+        return true;
+    }
 
-            gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), vtx);
-            (*cmd0)++;
-        }
+    F3DGfx* cmd = *cmd0;
+    F3DVtx* vtx = ResolveHashVertices(cmd);
+    if (vtx != nullptr) {
+        gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), vtx);
+    }
+    // This is a two-part display list command
+    (*cmd0)++;
+    return false;
+}
+
+static F3DVtx* ResolveFilepathVertices(const F3DGfx* cmd) {
+    F3DVtx* vtx = (F3DVtx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(
+        (const char*)cmd[0].words.w1);
+    return vtx != nullptr ? vtx + (cmd[1].words.w1 & 0xFFFF) : nullptr;
+}
+
+bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
+    Interpreter* gfx = sHotInstance;
+    if ((gfx->mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0 && gfx->DrawStaticRun(cmd0)) {
+        return true;
+    }
+    const F3DVtx* vtx = ResolveFilepathVertices(*cmd0);
+    (*cmd0)++;
+    F3DGfx* cmd = *cmd0;
+    if (vtx != nullptr) {
+        gfx->GfxSpVertex(cmd->words.w0, cmd->words.w1 >> 16, vtx);
     }
     return false;
 }
 
-bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
-    F3DGfx* cmd = *cmd0;
-    char* fileName = (char*)cmd->words.w1;
-    (*cmd0)++;
-    cmd = *cmd0;
-    size_t vtxCnt = cmd->words.w0;
-    size_t vtxIdxOff = cmd->words.w1 >> 16;
-    size_t vtxDataOff = cmd->words.w1 & 0xFFFF;
-    F3DVtx* vtx =
-        (F3DVtx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer((const char*)fileName);
-    vtx += vtxDataOff;
+// ---- Static geometry -------------------------------------------------------------------------------------------
+//
+// Rooms are drawn from display lists that never change. Under G_EX_STATIC_GEOMETRY each run of vertex loads and
+// triangles between two state changes is uploaded once, in model space, and drawn with a single call from then on.
+// The commands in between still run every frame, so animated textures, colours and matrices keep working.
+//
+// The processor and the graphics card round depth a little differently, so layers that lie exactly on each other only
+// stay in order if both are drawn the same way. That is why even the smallest run is kept.
 
-    gfx->GfxSpVertex(vtxCnt, vtxIdxOff, vtx);
-    return false;
+static std::mutex sChangedMutex;
+static std::vector<std::pair<uintptr_t, uintptr_t>> sChangedRanges;
+static std::atomic<bool> sTrackChanges = false; // set once there is anything to drop
+
+void Interpreter::StaticGeometryChanged(const void* data, size_t size) {
+    if (sTrackChanges && size != 0) {
+        std::lock_guard<std::mutex> lock(sChangedMutex);
+        sChangedRanges.emplace_back((uintptr_t)data, (uintptr_t)data + size);
+    }
+}
+
+void Interpreter::SetStaticGeometryEnabled(bool enabled) {
+    mStaticGeometryEnabled = enabled;
+}
+
+void Interpreter::ClearStaticRuns() {
+    for (auto& [key, run] : mStaticRuns) {
+        if (run.mesh != 0) {
+            mRapi->DeleteStaticMesh(run.mesh);
+        }
+    }
+    mStaticRuns.clear();
+}
+
+void Interpreter::DropChangedStaticRuns() {
+    std::vector<std::pair<uintptr_t, uintptr_t>> changed;
+    {
+        std::lock_guard<std::mutex> lock(sChangedMutex);
+        changed.swap(sChangedRanges);
+    }
+    if (mStaticRunsStale) {
+        mStaticRunsStale = false;
+        ClearStaticRuns();
+        return;
+    }
+    if (changed.empty() || mStaticRuns.empty()) {
+        return;
+    }
+
+    std::sort(changed.begin(), changed.end());
+    const auto overlaps = [&changed](const void* begin, const void* end) {
+        // The ranges are separate blocks of memory, so only the last one that starts before end can overlap.
+        auto it = std::lower_bound(changed.begin(), changed.end(), std::make_pair((uintptr_t)end, (uintptr_t)0));
+        return it != changed.begin() && std::prev(it)->second > (uintptr_t)begin;
+    };
+    for (auto it = mStaticRuns.begin(); it != mStaticRuns.end();) {
+        const StaticRun& run = it->second;
+        bool drop = overlaps(it->first.start, std::max(run.end, it->first.start + 1));
+        for (const auto& [vertices, count] : run.sources) {
+            drop = drop || overlaps(vertices, vertices + count);
+        }
+        if (drop) {
+            if (run.mesh != 0) {
+                mRapi->DeleteStaticMesh(run.mesh);
+            }
+            it = mStaticRuns.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
+    StaticRun run;
+    std::vector<StaticMeshVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::array<uint32_t, MAX_VERTICES> slot_index{};
+    bool suitable = true;
+
+    const auto load = [&](size_t count, size_t dest, const F3DVtx* source) {
+        if (source == nullptr || dest + count > MAX_VERTICES) {
+            suitable = false;
+            return;
+        }
+        run.sources.emplace_back(source, count);
+        for (size_t i = 0; i < count; i++) {
+            const F3DVtx_t& v = source[i].v;
+            // Same rounding as GfxSpVertex.
+            const short u = v.tc[0] * mRsp->texture_scaling_factor.s >> 16;
+            const short t = v.tc[1] * mRsp->texture_scaling_factor.t >> 16;
+            run.slots[dest + i] = &source[i];
+            slot_index[dest + i] = (uint32_t)vertices.size();
+            vertices.push_back({ { (float)v.ob[0], (float)v.ob[1], (float)v.ob[2] },
+                                 { (float)u, (float)t },
+                                 { v.cn[0], v.cn[1], v.cn[2], v.cn[3] } });
+        }
+    };
+    const auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {
+        for (uint32_t slot : { a, b, c }) {
+            if (slot >= MAX_VERTICES || run.slots[slot] == nullptr) {
+                suitable = false; // uses a vertex from before the run
+                return;
+            }
+        }
+        indices.insert(indices.end(), { slot_index[a], slot_index[b], slot_index[c] });
+    };
+
+    for (bool more = true; more && suitable;) {
+        switch ((int8_t)(cmd->words.w0 >> 24)) {
+            case OTR_G_VTX_OTR_HASH:
+                load(C0(12, 8), C0(1, 7) - C0(12, 8), ResolveHashVertices(cmd));
+                cmd += 2;
+                break;
+            case OTR_G_VTX_OTR_FILEPATH:
+                load(cmd[1].words.w0, cmd[1].words.w1 >> 16, ResolveFilepathVertices(cmd));
+                cmd += 2;
+                break;
+            case F3DEX2_G_TRI1:
+                triangle(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2);
+                cmd++;
+                break;
+            case F3DEX2_G_TRI2:
+                triangle(C0(17, 7), C0(9, 7), C0(1, 7));
+                triangle(C1(17, 7), C1(9, 7), C1(1, 7));
+                cmd++;
+                break;
+            case OTR_G_TRI1_OTR:
+                triangle((uint8_t)cmd->words.w0, (uint8_t)(cmd->words.w1 >> 16), (uint8_t)cmd->words.w1);
+                cmd++;
+                break;
+            default:
+                more = false;
+                break;
+        }
+    }
+
+    // An unsuitable run ends after the command that made it so: the rest may be suitable by itself.
+    run.end = cmd;
+    if (!suitable || indices.empty()) {
+        return run;
+    }
+
+    std::fill(std::begin(run.lo), std::end(run.lo), std::numeric_limits<float>::max());
+    std::fill(std::begin(run.hi), std::end(run.hi), std::numeric_limits<float>::lowest());
+    for (const StaticMeshVertex& v : vertices) {
+        for (int i = 0; i < 3; i++) {
+            run.lo[i] = std::min(run.lo[i], v.pos[i]);
+            run.hi[i] = std::max(run.hi[i], v.pos[i]);
+        }
+    }
+    run.mesh = mRapi->CreateStaticMesh(vertices.data(), vertices.size(), indices.data(), indices.size());
+    return run;
+}
+
+// The parts of GfxSpVertex and PackVertex that are the same for every vertex of a draw.
+void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
+    const TriState& ts = mTriState;
+    const float aspect = AdjXForAspectRatio(1.0f);
+    for (int i = 0; i < 4; i++) {
+        const float* row = mRsp->MP_matrix[i];
+        c.clip[0][i] = row[0] * aspect;
+        c.clip[1][i] = ts.clip.invertY ? -row[1] : row[1];
+        c.clip[2][i] = ts.clip.z_is_from_0_to_1 ? (row[2] + row[3]) / 2.0f : row[2];
+        c.clip[3][i] = row[3];
+        c.fogZ[i] = row[2];
+    }
+
+    const auto set = [](float out[4], const RGBA& color) {
+        out[0] = color.r / 255.0f;
+        out[1] = color.g / 255.0f;
+        out[2] = color.b / 255.0f;
+        out[3] = color.a / 255.0f;
+    };
+    const bool alpha_from_fog = (mRsp->geometry_mode & G_FOG) != 0;
+    c.fogParams[0] = mRsp->fog_mul;
+    c.fogParams[1] = mRsp->fog_offset;
+    c.fogParams[2] = alpha_from_fog ? 1.0f : 0.0f;
+    c.fogParams[3] = ts.use_blend_color ? 0.0f : 1.0f;
+    set(c.fogColor, ts.use_blend_color ? mRdp->blend_color : mRdp->fog_color);
+    c.fogColor[3] = mRdp->fog_color.a / 255.0f;
+    set(c.grayscale, mRdp->grayscale_color);
+
+    for (int t = 0; t < 2; t++) {
+        if (!ts.usedTextures[t]) {
+            continue;
+        }
+        const auto& tile = mRdp->texture_tile[ts.effective_tile[t]];
+        const auto shift_scale = [](int shift) {
+            return shift == 0 ? 1.0f : shift <= 10 ? 1.0f / (1 << shift) : (float)(1 << (16 - shift));
+        };
+        // Linear filter adds 0.5f to the coordinates
+        const float half = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT ? 0.5f : 0.0f;
+        c.uv[t][0] = shift_scale(tile.shifts) / 32.0f / ts.tex_width[t];
+        c.uv[t][1] = shift_scale(tile.shiftt) / 32.0f / ts.tex_height[t];
+        c.uv[t][2] = (half - tile.uls / 4.0f) / ts.tex_width[t];
+        c.uv[t][3] = (half - tile.ult / 4.0f) / ts.tex_height[t];
+        c.texClamp[t][0] = (ts.tex_width2[t] - 0.5f) / ts.tex_width[t];
+        c.texClamp[t][1] = (ts.tex_height2[t] - 0.5f) / ts.tex_height[t];
+    }
+
+    const RGBA shade{};
+    for (int j = 0; j < ts.numInputs; j++) {
+        for (int k = 0; k < 1 + (ts.use_alpha ? 1 : 0); k++) {
+            RGBA tmp{};
+            const RGBA* color = SelectInputColor(ts.comb->shader_input_mapping[k][j], shade, 0.0f, tmp);
+            const bool is_shade = color == &shade;
+            float value[4];
+            set(value, *color);
+            for (int i = k == 0 ? 0 : 3; i < (k == 0 ? 3 : 4); i++) {
+                c.input[j][i] = is_shade ? 0.0f : value[i];
+                c.inputShade[j][i] = is_shade ? 1.0f : 0.0f;
+            }
+            if (k == 1 && is_shade && ts.use_fog && !ts.use_blend_color) {
+                // Shade alpha is 100% for standard fog, see PackVertex
+                c.input[j][3] = 1.0f;
+                c.inputShade[j][3] = 0.0f;
+            }
+        }
+    }
+}
+
+bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
+    // Lit vertices depend on the lights, and a custom shader brings its own vertex shader.
+    if (!mStaticGeometryEnabled || !mRapi->SupportsStaticMeshes() || ucode_handler_index != ucode_f3dex2 ||
+        (mRsp->geometry_mode & G_LIGHTING) != 0 || !mShaderStack.empty() || mGfxDebugger->IsDebugging()) {
+        return false;
+    }
+
+    if (*cmd >= mClassicRun.first && *cmd < mClassicRun.second) {
+        return false; // inside a run that was turned down below
+    }
+
+    const StaticRunKey key = { *cmd, (uint32_t)mRsp->texture_scaling_factor.s << 16 | mRsp->texture_scaling_factor.t };
+    auto it = mStaticRuns.find(key);
+    if (it == mStaticRuns.end()) {
+        sTrackChanges = true;
+        it = mStaticRuns.emplace(key, BuildStaticRun(*cmd)).first;
+    }
+    const StaticRun& run = it->second;
+    if (run.mesh == 0) {
+        mClassicRun = { *cmd, run.end };
+        return false;
+    }
+
+    // Skip the run if all corners of its bounds lie on the wrong side of one clip plane (not near, see GfxSpVertex).
+    const float aspect = AdjXForAspectRatio(1.0f);
+    int outside = 1 | 2 | 4 | 8 | 32;
+    for (int corner = 0; corner < 8 && outside != 0; corner++) {
+        const float p[3] = { corner & 1 ? run.hi[0] : run.lo[0], corner & 2 ? run.hi[1] : run.lo[1],
+                             corner & 4 ? run.hi[2] : run.lo[2] };
+        float c[4];
+        for (int i = 0; i < 4; i++) {
+            c[i] = p[0] * mRsp->MP_matrix[0][i] + p[1] * mRsp->MP_matrix[1][i] + p[2] * mRsp->MP_matrix[2][i] +
+                   mRsp->MP_matrix[3][i];
+        }
+        c[0] *= aspect;
+        outside &= (c[0] < -c[3] ? 1 : 0) | (c[0] > c[3] ? 2 : 0) | (c[1] < -c[3] ? 4 : 0) | (c[1] > c[3] ? 8 : 0) |
+                   (c[2] > c[3] ? 32 : 0);
+    }
+
+    const uint32_t cull = mRsp->geometry_mode & get_attr(CULL_BOTH);
+    if (outside == 0 && (cull == 0 || cull != get_attr(CULL_BOTH))) {
+        if (!mTriState.valid) {
+            PrepareTriState(false);
+        }
+        if (mTriState.per_triangle_input) {
+            mClassicRun = { *cmd, run.end };
+            return false;
+        }
+        Flush(); // what came before the run is drawn before it
+
+        StaticMeshConstants constants{};
+        FillStaticConstants(constants);
+        StaticMeshCull mesh_cull = StaticMeshCull::None;
+        if (cull != 0) {
+            const bool inverted = (mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0;
+            mesh_cull = (cull == get_attr(CULL_BACK)) != inverted ? StaticMeshCull::Back : StaticMeshCull::Front;
+        }
+        mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
+        mRapi->DrawStaticMesh(run.mesh, constants, mesh_cull);
+    }
+
+    for (size_t i = 0; i < MAX_VERTICES; i++) {
+        if (run.slots[i] != nullptr) {
+            mSkippedVertices |= 1ull << i;
+            mSkippedSources[i] = run.slots[i];
+            mSkippedRuns[i] = key;
+        }
+    }
+    *cmd = const_cast<F3DGfx*>(run.end);
+    return true;
+}
+
+void Interpreter::LoadSkippedVertices(uint64_t slots) {
+    slots &= mSkippedVertices;
+    for (size_t i = 0; slots != 0; i++, slots >>= 1) {
+        if ((slots & 1) == 0) {
+            continue;
+        }
+        GfxSpVertex(1, i, mSkippedSources[i]);
+        // The state may have changed since the vertex was loaded. From now on this run is not skipped.
+        auto it = mStaticRuns.find(mSkippedRuns[i]);
+        if (it != mStaticRuns.end() && it->second.mesh != 0) {
+            mRapi->DeleteStaticMesh(it->second.mesh);
+            it->second.mesh = 0;
+        }
+    }
 }
 
 bool gfx_dl_otr_filepath_handler_custom(F3DGfx** cmd0) {
@@ -3873,6 +4197,7 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
 
     (*cmd0)++;
 
+    gfx->LoadSkippedVertices(1ull << vbidx);
     if (gfx->mRsp->loaded_vertices[vbidx].z <= zval ||
         (gfx->mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
@@ -4985,10 +5310,10 @@ static void gfx_step() {
     }
 #endif
 
-    if (sHotInstance != nullptr && ucode_handler_index == ucode_f3dex2 && opcode != F3DEX2_G_VTX &&
-        opcode != F3DEX2_G_TRI1 && opcode != F3DEX2_G_TRI2) {
-        sHotInstance->mTriState.valid = false;
-    } else if (ucode_handler_index != ucode_f3dex2 && sHotInstance != nullptr) {
+    // Only vertex loads and triangles leave the state behind mTriState alone.
+    if (ucode_handler_index != ucode_f3dex2 ||
+        (opcode != F3DEX2_G_VTX && opcode != F3DEX2_G_TRI1 && opcode != F3DEX2_G_TRI2 && opcode != OTR_G_VTX_OTR_HASH &&
+         opcode != OTR_G_VTX_OTR_FILEPATH && opcode != OTR_G_TRI1_OTR)) {
         sHotInstance->mTriState.valid = false;
     }
 
@@ -5040,6 +5365,8 @@ static void gfx_step() {
 
 void Interpreter::SpReset() {
     mTriState.valid = false;
+    mSkippedVertices = 0;
+    mClassicRun = {};
     while (!mShaderStack.empty()) {
         mShaderStack.pop();
     }
@@ -5244,6 +5571,7 @@ void Interpreter::RunGuiOnly() {
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
     SpReset();
+    DropChangedStaticRuns();
 
     mGetPixelDepthPending.clear();
     mGetPixelDepthCached.clear();
@@ -5597,6 +5925,10 @@ extern "C" int gfx_create_framebuffer(uint32_t width, uint32_t height, uint32_t 
 
 extern "C" void gfx_texture_cache_clear() {
     Fast::mInstance.lock().get()->TextureCacheClear();
+}
+
+extern "C" void gfx_static_geometry_changed(const void* data, size_t size) {
+    Fast::Interpreter::StaticGeometryChanged(data, size);
 }
 
 extern "C" void gfx_shader_cache_clear() {
