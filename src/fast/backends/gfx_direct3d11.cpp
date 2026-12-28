@@ -299,6 +299,10 @@ void GfxRenderingAPIDX11::Init() {
     ThrowIfFailed(mDevice->CreateBuffer(&constant_buffer_desc, nullptr, mPerPrimDepthCb.GetAddressOf()),
                   mWindowBackend->GetWindowHandle(), "Failed to create per-prim-depth constant buffer.");
 
+    constant_buffer_desc.ByteWidth = sizeof(StaticMeshConstants);
+    ThrowIfFailed(mDevice->CreateBuffer(&constant_buffer_desc, nullptr, mStaticMeshCb.GetAddressOf()),
+                  mWindowBackend->GetWindowHandle(), "Failed to create static mesh constant buffer.");
+
     // Create compute shader that can be used to retrieve depth buffer values
 
     const char* shader_source = R"(
@@ -667,7 +671,7 @@ void GfxRenderingAPIDX11::SetUseAlpha(bool use_alpha) {
     // Already part of the pipeline state from shader info
 }
 
-void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+void GfxRenderingAPIDX11::ApplyDrawState() {
 
     // The depth function depends on the decal mode too
     if (mLastDepthTest != mCurrentDepthTest || mLastDepthMask != mCurrentDepthMask ||
@@ -696,6 +700,8 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mLastZmodeDecal = mCurrentZmodeDecal;
 
         mRasterizerState.Reset();
+        mCulledRasterizerStates[0].Reset();
+        mCulledRasterizerStates[1].Reset();
 
         D3D11_RASTERIZER_DESC rasterizer_desc;
         ZeroMemory(&rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC));
@@ -780,6 +786,17 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->Unmap(mPerPrimDepthCb.Get(), 0);
         mPrimDepthDirty = false;
     }
+}
+
+void GfxRenderingAPIDX11::ApplyBlendState() {
+    if (mLastBlendState.Get() != mShaderProgram->blend_state.Get()) {
+        mLastBlendState = mShaderProgram->blend_state.Get();
+        mContext->OMSetBlendState(mShaderProgram->blend_state.Get(), 0, 0xFFFFFFFF);
+    }
+}
+
+void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+    ApplyDrawState();
 
     // Set vertex buffer data
 
@@ -802,11 +819,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->IASetInputLayout(mShaderProgram->input_layout.Get());
         mContext->VSSetShader(mShaderProgram->vertex_shader.Get(), 0, 0);
         mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
-
-        if (mLastBlendState.Get() != mShaderProgram->blend_state.Get()) {
-            mLastBlendState = mShaderProgram->blend_state.Get();
-            mContext->OMSetBlendState(mShaderProgram->blend_state.Get(), 0, 0xFFFFFFFF);
-        }
+        ApplyBlendState();
     }
 
     if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
@@ -817,6 +830,114 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
     mContext->Draw(buf_vbo_num_tris * 3, 0);
 }
 
+bool GfxRenderingAPIDX11::SupportsStaticMeshes() {
+    return mFeatureLevel >= D3D_FEATURE_LEVEL_10_0;
+}
+
+uint32_t GfxRenderingAPIDX11::CreateStaticMesh(const StaticMeshVertex* vertices, size_t numVertices,
+                                               const uint32_t* indices, size_t numIndices) {
+    StaticMeshD3D11 mesh;
+    mesh.num_indices = (UINT)numIndices;
+
+    const auto create = [this](const void* data, size_t size, UINT bind_flags, ID3D11Buffer** buffer) {
+        D3D11_BUFFER_DESC desc;
+        ZeroMemory(&desc, sizeof(D3D11_BUFFER_DESC));
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.ByteWidth = (UINT)size;
+        desc.BindFlags = bind_flags;
+        D3D11_SUBRESOURCE_DATA contents;
+        ZeroMemory(&contents, sizeof(D3D11_SUBRESOURCE_DATA));
+        contents.pSysMem = data;
+        ThrowIfFailed(mDevice->CreateBuffer(&desc, &contents, buffer));
+    };
+    create(vertices, numVertices * sizeof(StaticMeshVertex), D3D11_BIND_VERTEX_BUFFER,
+           mesh.vertex_buffer.GetAddressOf());
+    create(indices, numIndices * sizeof(uint32_t), D3D11_BIND_INDEX_BUFFER, mesh.index_buffer.GetAddressOf());
+
+    const uint32_t id = mNextStaticMesh++;
+    mStaticMeshes[id] = mesh;
+    return id;
+}
+
+void GfxRenderingAPIDX11::DeleteStaticMesh(uint32_t id) {
+    mStaticMeshes.erase(id);
+}
+
+void GfxRenderingAPIDX11::CreateStaticVertexShader(ShaderProgramD3D11* prg) {
+    CCFeatures cc_features;
+    gfx_cc_get_features(prg->shader_id0, prg->shader_id1, &cc_features);
+    size_t numFloats;
+    const std::string source = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
+                                                                mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
+
+    ComPtr<ID3DBlob> vs, error_blob;
+    HRESULT hr = mD3dCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "VSStatic", "vs_4_0",
+                             D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, vs.GetAddressOf(), error_blob.GetAddressOf());
+    if (FAILED(hr)) {
+        char* err = (char*)error_blob->GetBufferPointer();
+        MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
+        throw Ship::HResultException(hr, "Static vertex shader compilation failed");
+    }
+    ThrowIfFailed(mDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
+                                              prg->static_vertex_shader.GetAddressOf()));
+
+    const D3D11_INPUT_ELEMENT_DESC layout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(StaticMeshVertex, pos), D3D11_INPUT_PER_VERTEX_DATA,
+          0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(StaticMeshVertex, uv), D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(StaticMeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA,
+          0 },
+    };
+    ThrowIfFailed(mDevice->CreateInputLayout(layout, ARRAYSIZE(layout), vs->GetBufferPointer(), vs->GetBufferSize(),
+                                             prg->static_input_layout.GetAddressOf()));
+}
+
+void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
+    const StaticMeshD3D11& mesh = mStaticMeshes.at(id);
+    if (mShaderProgram->static_vertex_shader == nullptr) {
+        CreateStaticVertexShader(mShaderProgram);
+    }
+
+    ApplyDrawState();
+    ApplyBlendState();
+    if (cull != StaticMeshCull::None) {
+        auto& state = mCulledRasterizerStates[cull == StaticMeshCull::Back ? 1 : 0];
+        if (state == nullptr) {
+            D3D11_RASTERIZER_DESC desc;
+            mRasterizerState->GetDesc(&desc);
+            desc.CullMode = cull == StaticMeshCull::Back ? D3D11_CULL_BACK : D3D11_CULL_FRONT;
+            ThrowIfFailed(mDevice->CreateRasterizerState(&desc, state.GetAddressOf()));
+        }
+        mContext->RSSetState(state.Get());
+    }
+
+    D3D11_MAPPED_SUBRESOURCE ms;
+    ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
+    ThrowIfFailed(mContext->Map(mStaticMeshCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
+    memcpy(ms.pData, &constants, sizeof(constants));
+    mContext->Unmap(mStaticMeshCb.Get(), 0);
+
+    const UINT stride = sizeof(StaticMeshVertex), offset = 0;
+    mContext->IASetVertexBuffers(0, 1, mesh.vertex_buffer.GetAddressOf(), &stride, &offset);
+    mContext->IASetIndexBuffer(mesh.index_buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
+    mContext->IASetInputLayout(mShaderProgram->static_input_layout.Get());
+    mContext->VSSetShader(mShaderProgram->static_vertex_shader.Get(), 0, 0);
+    mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
+    if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+        mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+
+    mContext->DrawIndexed(mesh.num_indices, 0, 0);
+
+    // DrawTriangles has to set its own vertex buffer and shaders again.
+    mLastShaderProgram = nullptr;
+    mLastVertexBufferStride = 0;
+    if (cull != StaticMeshCull::None) {
+        mContext->RSSetState(mRasterizerState.Get());
+    }
+}
+
 void GfxRenderingAPIDX11::OnResize() {
     // create_render_target_views(true);
 }
@@ -825,6 +946,7 @@ void GfxRenderingAPIDX11::StartFrame() {
     // Set per-frame constant buffer
     ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };
     mContext->PSSetConstantBuffers(0, 3, buffers);
+    mContext->VSSetConstantBuffers(4, 1, mStaticMeshCb.GetAddressOf());
 
     mPerFrameCbData.noise_frame++;
     if (mPerFrameCbData.noise_frame > 150) {

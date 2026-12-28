@@ -171,6 +171,52 @@ PSInput VSMain(
     return result;
 }
 
+// Meshes kept on the graphics card: does what the interpreter otherwise does for every vertex on the CPU.
+// The constants are StaticMeshConstants from gfx_rendering_api.h.
+cbuffer StaticMeshCB : register(b4) {
+    float4 static_mesh[26];
+}
+
+struct StaticVSOutput {
+    PSInput v;
+    float far_clip : SV_ClipDistance0;
+};
+
+StaticVSOutput VSStatic(float3 aPos : POSITION, float2 aUv : TEXCOORD0, float4 aColor : COLOR0) {
+    StaticVSOutput result;
+    float4 pos = float4(aPos, 1.0);
+    float4 clip = float4(dot(pos, static_mesh[0]), dot(pos, static_mesh[1]), dot(pos, static_mesh[2]),
+                         dot(pos, static_mesh[3]));
+    result.v.position = clip;
+    // Depth is clamped rather than clipped, so what lies behind the far plane is left out here.
+    result.far_clip = clip.w - clip.z;
+
+    float4 shade = aColor;
+    if (static_mesh[5].z > 0.5) {
+        float w = abs(clip.w) < 0.001 ? 0.001 : clip.w;
+        float winv = w < 0.0 ? 32767.0 : 1.0 / w;
+        shade.a = floor(clamp(dot(pos, static_mesh[4]) * winv * static_mesh[5].x + static_mesh[5].y, 0.0, 255.0)) / 255.0;
+    }
+
+    @for(i in 0..2)
+        @if(o_textures[i])
+            result.v.uv@{i} = aUv * static_mesh[@{8 + i}].xy + static_mesh[@{8 + i}].zw;
+            @if(o_clamp[i][0]) result.v.texClampS@{i} = static_mesh[@{10 + i}].x;
+            @if(o_clamp[i][1]) result.v.texClampT@{i} = static_mesh[@{10 + i}].y;
+        @end
+    @end
+    @if(o_fog) result.v.fog = float4(static_mesh[6].rgb, static_mesh[5].w > 0.5 ? shade.a : static_mesh[6].a);
+    @if(o_grayscale) result.v.grayscale = static_mesh[7];
+    @for(i in 0..o_inputs)
+        @if(o_alpha)
+            result.v.input@{i + 1} = static_mesh[@{12 + i}] + static_mesh[@{19 + i}] * shade;
+        @else
+            result.v.input@{i + 1} = static_mesh[@{12 + i}].rgb + static_mesh[@{19 + i}].rgb * shade.rgb;
+        @end
+    @end
+    return result;
+}
+
 @if(o_root_signature)
     [RootSignature(RS)]
 @end

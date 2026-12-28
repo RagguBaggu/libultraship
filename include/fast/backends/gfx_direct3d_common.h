@@ -59,12 +59,21 @@ struct ShaderProgramD3D11 {
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_state;
+    // For meshes kept on the graphics card, made when first needed. The pixel shader is the same.
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> static_vertex_shader;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> static_input_layout;
 
     uint64_t shader_id0;
     uint64_t shader_id1;
     uint8_t numInputs;
     uint8_t numFloats;
     bool usedTextures[SHADER_MAX_TEXTURES];
+};
+
+struct StaticMeshD3D11 {
+    Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> index_buffer;
+    UINT num_indices;
 };
 
 class GfxWindowBackendDXGI;
@@ -94,6 +103,11 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void SetScissor(int x, int y, int width, int height) override;
     void SetUseAlpha(bool useAlpha) override;
     void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+    bool SupportsStaticMeshes() override;
+    uint32_t CreateStaticMesh(const StaticMeshVertex* vertices, size_t numVertices, const uint32_t* indices,
+                              size_t numIndices) override;
+    void DeleteStaticMesh(uint32_t id) override;
+    void DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) override;
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
@@ -128,6 +142,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
   private:
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
+    void ApplyDrawState();
+    void ApplyBlendState();
+    void CreateStaticVertexShader(ShaderProgramD3D11* prg);
 
     HMODULE mDX11Module;
 
@@ -137,11 +154,13 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     uint32_t mMsaaNumQualityLevels[D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT];
 
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> mRasterizerState;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> mCulledRasterizerStates[2]; // the same, leaving out front or back
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> mDepthStencilState;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mVertexBuffer;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerFrameCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerDrawCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerPrimDepthCb;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> mStaticMeshCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mCoordBuffer;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mCoordBufferSrv;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mDepthValueOutputBuffer;
@@ -161,6 +180,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     PerPrimDepthCB mPerPrimDepthCbData;
 
     std::map<std::pair<uint64_t, uint32_t>, struct ShaderProgramD3D11> mShaderProgramPool;
+
+    std::unordered_map<uint32_t, StaticMeshD3D11> mStaticMeshes;
+    uint32_t mNextStaticMesh = 1;
 
     std::vector<struct TextureData> mTextures;
     int mCurrentTile;
