@@ -370,6 +370,30 @@ struct MaskedTextureEntry {
     uint8_t* replacementData;
 };
 
+// Everything GfxSpTri1 derives from the RDP/RSP state. It only changes between runs of triangles.
+struct TriState {
+    bool valid = false;
+    bool is_rect, use_alpha, use_fog, use_blend_color, use_grayscale;
+    bool per_triangle_input; // a shader input depends on the triangle, not only on the vertex
+    bool usedTextures[2];
+    uint8_t numInputs;
+    uint32_t tm;
+    uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
+    uint32_t effective_tile[2];
+    ColorCombiner* comb;
+    GfxClipParameters clip;
+    uint64_t generation = 0;
+};
+
+// Position, two textures with clamping, fog, grayscale and seven combiner inputs.
+constexpr size_t MAX_FLOATS_PER_VERTEX = 4 + 2 * 4 + 4 + 4 + 7 * 4;
+
+struct PackedVertex {
+    uint64_t generation = 0;
+    size_t len = 0;
+    float data[MAX_FLOATS_PER_VERTEX];
+};
+
 class Interpreter {
   public:
     Interpreter();
@@ -504,6 +528,11 @@ class Interpreter {
     static void NormalizeVector(float v[3]);
     static void TransposedMatrixMul(float res[3], const float a[3], const float b[4][4]);
     static void MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]);
+
+    void PrepareTriState(bool isRect);
+    size_t PackVertex(const TriState& ts, const LoadedVertex* vtx, const LoadedVertex* v1, float* out) const;
+    TriState mTriState;
+    PackedVertex mPackedVertices[MAX_VERTICES + 4];
 
     RSP* mRsp;
     RDP* mRdp;

@@ -112,7 +112,7 @@ static std::string GetPathWithoutFileName(char* filePath) {
     return filePath;
 }
 
-constexpr size_t MAX_TRI_BUFFER = 256;
+constexpr size_t MAX_TRI_BUFFER = 256; // must match the backends' vertex buffers
 
 Interpreter::Interpreter() {
     mRsp = new RSP();
@@ -127,9 +127,12 @@ Interpreter::~Interpreter() {
 }
 
 static std::weak_ptr<Interpreter> mInstance;
+// The hottest commands run once or more per triangle, where locking the weak_ptr is measurable.
+static Interpreter* sHotInstance = nullptr;
 // Set a cached pointer to the instance so we don't need to go through the window every time
 void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
     mInstance = gfx;
+    sHotInstance = gfx.get();
 }
 
 // N64 prim_depth is 15-bit (0 near, 0x7FFF far).
@@ -1584,7 +1587,16 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
 }
 
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
+    // Local copies: the compiler can't prove that writing a loaded vertex leaves the matrix alone.
+    float mp[4][4];
+    memcpy(mp, mRsp->MP_matrix, sizeof(mp));
+    const bool keep_aspect = AdjXForAspectRatio(1.0f) == 1.0f;
+    const float aspect_ratio = (float)mCurDimensions.width / (float)mCurDimensions.height;
+    const uint32_t geometry_mode = mRsp->geometry_mode;
+    const float fog_mul = mRsp->fog_mul, fog_offset = mRsp->fog_offset;
+    const uint16_t scale_s = mRsp->texture_scaling_factor.s, scale_t = mRsp->texture_scaling_factor.t;
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
+        mPackedVertices[dest_index].generation = 0;
         const F3DVtx_t* v = &vertices[i].v;
         const F3DVtx_tn* vn = &vertices[i].n;
         struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
@@ -1593,29 +1605,27 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             return;
         }
 
-        float x = v->ob[0] * mRsp->MP_matrix[0][0] + v->ob[1] * mRsp->MP_matrix[1][0] +
-                  v->ob[2] * mRsp->MP_matrix[2][0] + mRsp->MP_matrix[3][0];
-        float y = v->ob[0] * mRsp->MP_matrix[0][1] + v->ob[1] * mRsp->MP_matrix[1][1] +
-                  v->ob[2] * mRsp->MP_matrix[2][1] + mRsp->MP_matrix[3][1];
-        float z = v->ob[0] * mRsp->MP_matrix[0][2] + v->ob[1] * mRsp->MP_matrix[1][2] +
-                  v->ob[2] * mRsp->MP_matrix[2][2] + mRsp->MP_matrix[3][2];
-        float w = v->ob[0] * mRsp->MP_matrix[0][3] + v->ob[1] * mRsp->MP_matrix[1][3] +
-                  v->ob[2] * mRsp->MP_matrix[2][3] + mRsp->MP_matrix[3][3];
+        float x = v->ob[0] * mp[0][0] + v->ob[1] * mp[1][0] + v->ob[2] * mp[2][0] + mp[3][0];
+        float y = v->ob[0] * mp[0][1] + v->ob[1] * mp[1][1] + v->ob[2] * mp[2][1] + mp[3][1];
+        float z = v->ob[0] * mp[0][2] + v->ob[1] * mp[1][2] + v->ob[2] * mp[2][2] + mp[3][2];
+        float w = v->ob[0] * mp[0][3] + v->ob[1] * mp[1][3] + v->ob[2] * mp[2][3] + mp[3][3];
 
         float world_pos[3] = { 0.0 };
-        if (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) {
+        if (geometry_mode & G_LIGHTING_POSITIONAL) {
             float(*mtx)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
             world_pos[0] = v->ob[0] * mtx[0][0] + v->ob[1] * mtx[1][0] + v->ob[2] * mtx[2][0] + mtx[3][0];
             world_pos[1] = v->ob[0] * mtx[0][1] + v->ob[1] * mtx[1][1] + v->ob[2] * mtx[2][1] + mtx[3][1];
             world_pos[2] = v->ob[0] * mtx[0][2] + v->ob[1] * mtx[1][2] + v->ob[2] * mtx[2][2] + mtx[3][2];
         }
 
-        x = AdjXForAspectRatio(x);
+        if (!keep_aspect) {
+            x = x * (4.0f / 3.0f) / aspect_ratio;
+        }
 
-        short U = v->tc[0] * mRsp->texture_scaling_factor.s >> 16;
-        short V = v->tc[1] * mRsp->texture_scaling_factor.t >> 16;
+        short U = v->tc[0] * scale_s >> 16;
+        short V = v->tc[1] * scale_t >> 16;
 
-        if (mRsp->geometry_mode & G_LIGHTING) {
+        if (geometry_mode & G_LIGHTING) {
             if (mRsp->lights_changed) {
                 for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
                     CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
@@ -1633,7 +1643,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
 
             for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
                 float intensity = 0;
-                if ((mRsp->geometry_mode & G_LIGHTING_POSITIONAL) && (mRsp->current_lights[i].p.unk3 != 0)) {
+                if ((geometry_mode & G_LIGHTING_POSITIONAL) && (mRsp->current_lights[i].p.unk3 != 0)) {
                     // Calculate distance from the light to the vertex
                     float dist_vec[3] = { mRsp->current_lights[i].p.pos[0] - world_pos[0],
                                           mRsp->current_lights[i].p.pos[1] - world_pos[1],
@@ -1687,7 +1697,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.g = g > 255 ? 255 : g;
             d->color.b = b > 255 ? 255 : b;
 
-            if (mRsp->geometry_mode & G_TEXTURE_GEN) {
+            if (geometry_mode & G_TEXTURE_GEN) {
                 float dotx = 0, doty = 0;
                 dotx += vn->n[0] * mRsp->current_lookat_coeffs[0][0];
                 dotx += vn->n[1] * mRsp->current_lookat_coeffs[0][1];
@@ -1702,7 +1712,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                 dotx = Ship::Math::clamp(dotx, -1.0f, 1.0f);
                 doty = Ship::Math::clamp(doty, -1.0f, 1.0f);
 
-                if (mRsp->geometry_mode & G_TEXTURE_GEN_LINEAR) {
+                if (geometry_mode & G_TEXTURE_GEN_LINEAR) {
                     // Not sure exactly what formula we should use to get accurate values
                     /*dotx = (2.906921f * dotx * dotx + 1.36114f) * dotx;
                     doty = (2.906921f * doty * doty + 1.36114f) * doty;
@@ -1751,7 +1761,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         d->z = z;
         d->w = w;
 
-        if (mRsp->geometry_mode & G_FOG) {
+        if (geometry_mode & G_FOG) {
             if (fabsf(w) < 0.001f) {
                 // To avoid division by zero
                 w = 0.001f;
@@ -1762,8 +1772,8 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                 winv = std::numeric_limits<int16_t>::max();
             }
 
-            float fog_z = z * winv * mRsp->fog_mul + mRsp->fog_offset;
-            fog_z = Ship::Math::clamp(fog_z, 0.0f, 255.0f);
+            float fog_z = z * winv * fog_mul + fog_offset;
+            fog_z = std::clamp(fog_z, 0.0f, 255.0f);
             d->color.a = fog_z; // Use alpha variable to store fog factor
         } else {
             d->color.a = v->cn[3];
@@ -1780,60 +1790,11 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     LoadedVertex* v = &mRsp->loaded_vertices[vtx_idx];
     v->u = s;
     v->v = t;
+    mPackedVertices[vtx_idx].generation = 0;
 }
 
-void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
-    struct LoadedVertex* v1 = &mRsp->loaded_vertices[vtx1_idx];
-    struct LoadedVertex* v2 = &mRsp->loaded_vertices[vtx2_idx];
-    struct LoadedVertex* v3 = &mRsp->loaded_vertices[vtx3_idx];
-    struct LoadedVertex* v_arr[3] = { v1, v2, v3 };
-
-    // if (rand()%2) return;
-
-    if (v1->clip_rej & v2->clip_rej & v3->clip_rej) {
-        // The whole triangle lies outside the visible area
-        return;
-    }
-
-    const uint32_t cull_both = get_attr(CULL_BOTH);
-    const uint32_t cull_front = get_attr(CULL_FRONT);
-    const uint32_t cull_back = get_attr(CULL_BACK);
-
-    if ((mRsp->geometry_mode & cull_both) != 0) {
-        float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
-        float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
-        float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
-        float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
-        float cross = dx1 * dy2 - dy1 * dx2;
-
-        if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
-            // If one vertex lies behind the eye, negating cross will give the correct result.
-            // If all vertices lie behind the eye, the triangle will be rejected anyway.
-            cross = -cross;
-        }
-
-        // G_EX_INVERT_CULLING is a LUS extension, not tied to a specific ucode,
-        // so apply it regardless of the active microcode handler.
-        if ((mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0) {
-            cross = -cross;
-        }
-
-        auto cull_type = mRsp->geometry_mode & cull_both;
-
-        if (cull_type == cull_front) {
-            if (cross <= 0) {
-                return;
-            }
-        } else if (cull_type == cull_back) {
-            if (cross >= 0) {
-                return;
-            }
-        } else if (cull_type == cull_both) {
-            // Why is this even an option?
-            return;
-        }
-    }
-
+void Interpreter::PrepareTriState(bool is_rect) {
+    TriState& ts = mTriState;
     // depth_test is set when the fragment has a depth value to compare (either from vertex Z via
     // RSP G_ZBUFFER, or from the prim-depth register via G_ZS_PRIM) and Z_CMP is requested.
     bool zbuffer_enabled = (mRsp->geometry_mode & G_ZBUFFER) == G_ZBUFFER;
@@ -1946,10 +1907,14 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     key.options = cc_options;
 
     ColorCombiner* comb = LookupOrCreateColorCombiner(key);
+    ts.comb = comb;
 
     uint32_t tm = 0;
-    uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
-    uint32_t effective_tile[2];
+    auto& tex_width = ts.tex_width;
+    auto& tex_height = ts.tex_height;
+    auto& tex_width2 = ts.tex_width2;
+    auto& tex_height2 = ts.tex_height2;
+    auto& effective_tile = ts.effective_tile;
 
     for (int i = 0; i < 2; i++) {
         uint32_t tile = mRdp->first_tile_index + i;
@@ -2089,191 +2054,279 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         mRapi->SetUseAlpha(use_alpha);
         mRenderingState.alpha_blend = use_alpha;
     }
-    uint8_t numInputs;
-    bool usedTextures[2];
-
-    mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
-
-    struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
-
-    for (int i = 0; i < 3; i++) {
-        float z = v_arr[i]->z, w = v_arr[i]->w;
-        if (clip_parameters.z_is_from_0_to_1) {
-            z = (z + w) / 2.0f;
+    mRapi->ShaderGetInfo(prg, &ts.numInputs, ts.usedTextures);
+    ts.clip = mRapi->GetClipParameters();
+    ts.tm = tm;
+    ts.use_alpha = use_alpha;
+    ts.use_fog = use_fog;
+    ts.use_blend_color = use_blend_color;
+    ts.use_grayscale = use_grayscale;
+    ts.is_rect = is_rect;
+    ts.per_triangle_input = false;
+    for (int j = 0; j < ts.numInputs; j++) {
+        for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
+            ts.per_triangle_input |= comb->shader_input_mapping[k][j] == G_CCMUX_LOD_FRACTION;
         }
+    }
+    ts.generation++;
+    ts.valid = true;
+}
 
-        mBufVbo[mBufVboLen++] = v_arr[i]->x;
-        mBufVbo[mBufVboLen++] = clip_parameters.invertY ? -v_arr[i]->y : v_arr[i]->y;
-        mBufVbo[mBufVboLen++] = z;
-        mBufVbo[mBufVboLen++] = w;
+size_t Interpreter::PackVertex(const TriState& ts, const LoadedVertex* vtx, const LoadedVertex* v1, float* out) const {
+    size_t len = 0;
+    float z = vtx->z, w = vtx->w;
+    if (ts.clip.z_is_from_0_to_1) {
+        z = (z + w) / 2.0f;
+    }
 
-        for (int t = 0; t < 2; t++) {
-            if (!usedTextures[t]) {
-                continue;
-            }
-            float u = v_arr[i]->u / 32.0f;
-            float v = v_arr[i]->v / 32.0f;
+    out[len++] = vtx->x;
+    out[len++] = ts.clip.invertY ? -vtx->y : vtx->y;
+    out[len++] = z;
+    out[len++] = w;
 
-            uint32_t uv_tile = effective_tile[t];
-            int shifts = mRdp->texture_tile[uv_tile].shifts;
-            int shiftt = mRdp->texture_tile[uv_tile].shiftt;
-            if (shifts != 0) {
-                if (shifts <= 10) {
-                    u /= 1 << shifts;
-                } else {
-                    u *= 1 << (16 - shifts);
-                }
-            }
-            if (shiftt != 0) {
-                if (shiftt <= 10) {
-                    v /= 1 << shiftt;
-                } else {
-                    v *= 1 << (16 - shiftt);
-                }
-            }
-
-            u -= mRdp->texture_tile[uv_tile].uls / 4.0f;
-            v -= mRdp->texture_tile[uv_tile].ult / 4.0f;
-
-            if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
-                // Linear filter adds 0.5f to the coordinates
-                if (!is_rect) {
-                    u += 0.5f;
-                    v += 0.5f;
-                }
-            }
-
-            mBufVbo[mBufVboLen++] = u / tex_width[t];
-            mBufVbo[mBufVboLen++] = v / tex_height[t];
-
-            bool clampS = tm & (1 << 2 * t);
-            bool clampT = tm & (1 << 2 * t + 1);
-
-            if (clampS) {
-                mBufVbo[mBufVboLen++] = (tex_width2[t] - 0.5f) / tex_width[t];
-            }
-
-            if (clampT) {
-                mBufVbo[mBufVboLen++] = (tex_height2[t] - 0.5f) / tex_height[t];
-            }
+    for (int t = 0; t < 2; t++) {
+        if (!ts.usedTextures[t]) {
+            continue;
         }
+        float u = vtx->u / 32.0f;
+        float v = vtx->v / 32.0f;
 
-        if (use_fog) {
-            if (use_blend_color) {
-                // Shroud/blend mode: blend toward blend_color using fog alpha as factor
-                mBufVbo[mBufVboLen++] = mRdp->blend_color.r / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->blend_color.g / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->blend_color.b / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.a / 255.0f;
+        uint32_t uv_tile = ts.effective_tile[t];
+        int shifts = mRdp->texture_tile[uv_tile].shifts;
+        int shiftt = mRdp->texture_tile[uv_tile].shiftt;
+        if (shifts != 0) {
+            if (shifts <= 10) {
+                u /= 1 << shifts;
             } else {
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.r / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.g / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.b / 255.0f;
-                mBufVbo[mBufVboLen++] = v_arr[i]->color.a / 255.0f; // fog factor (not alpha)
+                u *= 1 << (16 - shifts);
+            }
+        }
+        if (shiftt != 0) {
+            if (shiftt <= 10) {
+                v /= 1 << shiftt;
+            } else {
+                v *= 1 << (16 - shiftt);
             }
         }
 
-        if (use_grayscale) {
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.r / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.g / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.b / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.a / 255.0f; // lerp interpolation factor (not alpha)
+        u -= mRdp->texture_tile[uv_tile].uls / 4.0f;
+        v -= mRdp->texture_tile[uv_tile].ult / 4.0f;
+
+        if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
+            // Linear filter adds 0.5f to the coordinates
+            if (!ts.is_rect) {
+                u += 0.5f;
+                v += 0.5f;
+            }
         }
 
-        for (int j = 0; j < numInputs; j++) {
-            RGBA* color;
-            RGBA tmp;
-            for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
-                switch (comb->shader_input_mapping[k][j]) {
-                        // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
-                        // (except LOD fraction).
-                    case G_CCMUX_PRIMITIVE:
-                        color = &mRdp->prim_color;
-                        break;
-                    case G_CCMUX_SHADE:
-                        color = &v_arr[i]->color;
-                        break;
-                    case G_CCMUX_ENVIRONMENT:
-                        color = &mRdp->env_color;
-                        break;
-                    case G_CCMUX_PRIMITIVE_ALPHA: {
-                        tmp.r = tmp.g = tmp.b = mRdp->prim_color.a;
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_ENV_ALPHA: {
-                        tmp.r = tmp.g = tmp.b = mRdp->env_color.a;
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_PRIM_LOD_FRAC: {
-                        tmp.r = tmp.g = tmp.b = mRdp->prim_lod_fraction;
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_LOD_FRACTION: {
-                        if (mRdp->other_mode_l & G_TL_LOD) {
-                            // "Hack" that works for Bowser - Peach painting
-                            float distance_frac = (v1->w - 3000.0f) / 3000.0f;
-                            if (distance_frac < 0.0f) {
-                                distance_frac = 0.0f;
-                            }
-                            if (distance_frac > 1.0f) {
-                                distance_frac = 1.0f;
-                            }
-                            tmp.r = tmp.g = tmp.b = tmp.a = distance_frac * 255.0f;
-                        } else {
-                            tmp.r = tmp.g = tmp.b = tmp.a = 255.0f;
+        out[len++] = u / ts.tex_width[t];
+        out[len++] = v / ts.tex_height[t];
+
+        bool clampS = ts.tm & (1 << 2 * t);
+        bool clampT = ts.tm & (1 << 2 * t + 1);
+
+        if (clampS) {
+            out[len++] = (ts.tex_width2[t] - 0.5f) / ts.tex_width[t];
+        }
+
+        if (clampT) {
+            out[len++] = (ts.tex_height2[t] - 0.5f) / ts.tex_height[t];
+        }
+    }
+
+    if (ts.use_fog) {
+        if (ts.use_blend_color) {
+            // Shroud/blend mode: blend toward blend_color using fog alpha as factor
+            out[len++] = mRdp->blend_color.r / 255.0f;
+            out[len++] = mRdp->blend_color.g / 255.0f;
+            out[len++] = mRdp->blend_color.b / 255.0f;
+            out[len++] = mRdp->fog_color.a / 255.0f;
+        } else {
+            out[len++] = mRdp->fog_color.r / 255.0f;
+            out[len++] = mRdp->fog_color.g / 255.0f;
+            out[len++] = mRdp->fog_color.b / 255.0f;
+            out[len++] = vtx->color.a / 255.0f; // fog factor (not alpha)
+        }
+    }
+
+    if (ts.use_grayscale) {
+        out[len++] = mRdp->grayscale_color.r / 255.0f;
+        out[len++] = mRdp->grayscale_color.g / 255.0f;
+        out[len++] = mRdp->grayscale_color.b / 255.0f;
+        out[len++] = mRdp->grayscale_color.a / 255.0f; // lerp interpolation factor (not alpha)
+    }
+
+    for (int j = 0; j < ts.numInputs; j++) {
+        const RGBA* color;
+        RGBA tmp;
+        for (int k = 0; k < 1 + (ts.use_alpha ? 1 : 0); k++) {
+            switch (ts.comb->shader_input_mapping[k][j]) {
+                    // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
+                    // (except LOD fraction).
+                case G_CCMUX_PRIMITIVE:
+                    color = &mRdp->prim_color;
+                    break;
+                case G_CCMUX_SHADE:
+                    color = &vtx->color;
+                    break;
+                case G_CCMUX_ENVIRONMENT:
+                    color = &mRdp->env_color;
+                    break;
+                case G_CCMUX_PRIMITIVE_ALPHA: {
+                    tmp.r = tmp.g = tmp.b = mRdp->prim_color.a;
+                    color = &tmp;
+                    break;
+                }
+                case G_CCMUX_ENV_ALPHA: {
+                    tmp.r = tmp.g = tmp.b = mRdp->env_color.a;
+                    color = &tmp;
+                    break;
+                }
+                case G_CCMUX_PRIM_LOD_FRAC: {
+                    tmp.r = tmp.g = tmp.b = mRdp->prim_lod_fraction;
+                    color = &tmp;
+                    break;
+                }
+                case G_CCMUX_LOD_FRACTION: {
+                    if (mRdp->other_mode_l & G_TL_LOD) {
+                        // "Hack" that works for Bowser - Peach painting
+                        float distance_frac = (v1->w - 3000.0f) / 3000.0f;
+                        if (distance_frac < 0.0f) {
+                            distance_frac = 0.0f;
                         }
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_KEY_CENTER:
-                        color = &mRdp->key_center;
-                        break;
-                    case G_CCMUX_KEY_SCALE:
-                        color = &mRdp->key_scale;
-                        break;
-                    case G_CCMUX_CONVERT_K4: {
-                        tmp.r = tmp.g = tmp.b = mRdp->convert_k[4];
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_CONVERT_K5: {
-                        tmp.r = tmp.g = tmp.b = mRdp->convert_k[5];
-                        color = &tmp;
-                        break;
-                    }
-                    case G_ACMUX_PRIM_LOD_FRAC:
-                        tmp.a = mRdp->prim_lod_fraction;
-                        color = &tmp;
-                        break;
-                    default:
-                        memset(&tmp, 0, sizeof(tmp));
-                        color = &tmp;
-                        break;
-                }
-                if (k == 0) {
-                    mBufVbo[mBufVboLen++] = color->r / 255.0f;
-                    mBufVbo[mBufVboLen++] = color->g / 255.0f;
-                    mBufVbo[mBufVboLen++] = color->b / 255.0f;
-                } else {
-                    if (use_fog && !use_blend_color && color == &v_arr[i]->color) {
-                        // Shade alpha is 100% for standard fog, blend color mode preserves
-                        // it since fog alpha is the blend factor
-                        mBufVbo[mBufVboLen++] = 1.0f;
+                        if (distance_frac > 1.0f) {
+                            distance_frac = 1.0f;
+                        }
+                        tmp.r = tmp.g = tmp.b = tmp.a = distance_frac * 255.0f;
                     } else {
-                        mBufVbo[mBufVboLen++] = color->a / 255.0f;
+                        tmp.r = tmp.g = tmp.b = tmp.a = 255.0f;
                     }
+                    color = &tmp;
+                    break;
+                }
+                case G_CCMUX_KEY_CENTER:
+                    color = &mRdp->key_center;
+                    break;
+                case G_CCMUX_KEY_SCALE:
+                    color = &mRdp->key_scale;
+                    break;
+                case G_CCMUX_CONVERT_K4: {
+                    tmp.r = tmp.g = tmp.b = mRdp->convert_k[4];
+                    color = &tmp;
+                    break;
+                }
+                case G_CCMUX_CONVERT_K5: {
+                    tmp.r = tmp.g = tmp.b = mRdp->convert_k[5];
+                    color = &tmp;
+                    break;
+                }
+                case G_ACMUX_PRIM_LOD_FRAC:
+                    tmp.a = mRdp->prim_lod_fraction;
+                    color = &tmp;
+                    break;
+                default:
+                    memset(&tmp, 0, sizeof(tmp));
+                    color = &tmp;
+                    break;
+            }
+            if (k == 0) {
+                out[len++] = color->r / 255.0f;
+                out[len++] = color->g / 255.0f;
+                out[len++] = color->b / 255.0f;
+            } else {
+                if (ts.use_fog && !ts.use_blend_color && color == &vtx->color) {
+                    // Shade alpha is 100% for standard fog, blend color mode preserves
+                    // it since fog alpha is the blend factor
+                    out[len++] = 1.0f;
+                } else {
+                    out[len++] = color->a / 255.0f;
                 }
             }
         }
+    }
 
-        // struct RGBA *color = &v_arr[i]->color;
-        // mBufVbo[mBufVboLen++] = color->r / 255.0f;
-        // mBufVbo[mBufVboLen++] = color->g / 255.0f;
-        // mBufVbo[mBufVboLen++] = color->b / 255.0f;
-        // mBufVbo[mBufVboLen++] = color->a / 255.0f;
+    // struct RGBA *color = &vtx->color;
+    // out[len++] = color->r / 255.0f;
+    // out[len++] = color->g / 255.0f;
+    // out[len++] = color->b / 255.0f;
+    // out[len++] = color->a / 255.0f;
+    return len;
+}
+
+void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
+    struct LoadedVertex* v1 = &mRsp->loaded_vertices[vtx1_idx];
+    struct LoadedVertex* v2 = &mRsp->loaded_vertices[vtx2_idx];
+    struct LoadedVertex* v3 = &mRsp->loaded_vertices[vtx3_idx];
+    struct LoadedVertex* v_arr[3] = { v1, v2, v3 };
+
+    // if (rand()%2) return;
+
+    if (v1->clip_rej & v2->clip_rej & v3->clip_rej) {
+        // The whole triangle lies outside the visible area
+        return;
+    }
+
+    const uint32_t cull_both = get_attr(CULL_BOTH);
+    const uint32_t cull_front = get_attr(CULL_FRONT);
+    const uint32_t cull_back = get_attr(CULL_BACK);
+
+    if ((mRsp->geometry_mode & cull_both) != 0) {
+        float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
+        float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
+        float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
+        float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
+        float cross = dx1 * dy2 - dy1 * dx2;
+
+        if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
+            // If one vertex lies behind the eye, negating cross will give the correct result.
+            // If all vertices lie behind the eye, the triangle will be rejected anyway.
+            cross = -cross;
+        }
+
+        // G_EX_INVERT_CULLING is a LUS extension, not tied to a specific ucode,
+        // so apply it regardless of the active microcode handler.
+        if ((mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0) {
+            cross = -cross;
+        }
+
+        auto cull_type = mRsp->geometry_mode & cull_both;
+
+        if (cull_type == cull_front) {
+            if (cross <= 0) {
+                return;
+            }
+        } else if (cull_type == cull_back) {
+            if (cross >= 0) {
+                return;
+            }
+        } else if (cull_type == cull_both) {
+            // Why is this even an option?
+            return;
+        }
+    }
+
+    TriState& ts = mTriState;
+    if (!ts.valid || is_rect) {
+        PrepareTriState(is_rect);
+        ts.valid = !is_rect;
+    }
+
+    if (ts.per_triangle_input) {
+        for (const LoadedVertex* vtx : v_arr) {
+            mBufVboLen += PackVertex(ts, vtx, v1, mBufVbo + mBufVboLen);
+        }
+    } else {
+        // Vertices are shared by several triangles: pack each once per load and state, then copy.
+        for (LoadedVertex* vtx : v_arr) {
+            PackedVertex& pv = mPackedVertices[vtx - mRsp->loaded_vertices];
+            if (pv.generation != ts.generation) {
+                pv.len = PackVertex(ts, vtx, v1, pv.data);
+                pv.generation = ts.generation;
+            }
+            memcpy(mBufVbo + mBufVboLen, pv.data, pv.len * sizeof(float));
+            mBufVboLen += pv.len;
+        }
     }
 
     if (++mBufVboNumTris == MAX_TRI_BUFFER) {
@@ -3621,7 +3674,7 @@ bool gfx_texture_handler_f3d(F3DGfx** cmd0) {
 
 // Almost all versions of the microcode have their own version of this opcode
 bool gfx_vtx_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = sHotInstance;
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), gfx->SegAddrVtx(cmd->words.w1));
@@ -3890,7 +3943,7 @@ bool gfx_tri1_otr_handler_f3dex2(F3DGfx** cmd0) {
 }
 
 bool gfx_tri1_handler_f3dex2(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = sHotInstance;
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpTri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2, false);
@@ -3918,7 +3971,7 @@ bool gfx_tri1_handler_f3d(F3DGfx** cmd0) {
 
 // F3DEX, and F3DEX2 share a tri2 function, however F3DEX has a different quad function.
 bool gfx_tri2_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = sHotInstance;
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpTri1(C0(17, 7), C0(9, 7), C0(1, 7), false);
@@ -4932,6 +4985,13 @@ static void gfx_step() {
     }
 #endif
 
+    if (sHotInstance != nullptr && ucode_handler_index == ucode_f3dex2 && opcode != F3DEX2_G_VTX &&
+        opcode != F3DEX2_G_TRI1 && opcode != F3DEX2_G_TRI2) {
+        sHotInstance->mTriState.valid = false;
+    } else if (ucode_handler_index != ucode_f3dex2 && sHotInstance != nullptr) {
+        sHotInstance->mTriState.valid = false;
+    }
+
     if (opcode == F3DEX2_G_LOAD_UCODE) {
         gfx_set_ucode_handler((UcodeHandlers)(cmd->words.w0 & 0xFFFFFF));
         ++cmd;
@@ -4979,6 +5039,7 @@ static void gfx_step() {
 }
 
 void Interpreter::SpReset() {
+    mTriState.valid = false;
     while (!mShaderStack.empty()) {
         mShaderStack.pop();
     }
