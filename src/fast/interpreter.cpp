@@ -26,6 +26,7 @@
 #include <limits>
 #include <numeric>
 #include <mutex>
+#include <thread>
 #include "fast/resource/type/Light.h"
 #include "fast/resource/type/Vertex.h"
 
@@ -37,6 +38,7 @@
 #include <string>
 
 #include "fast/interpreter.h"
+#include "fast/game_parts.h"
 #include "fast/BackgroundWorkers.h"
 #include "fast/resource/type/DisplayList.h"
 #include "fast/lus_gbi.h"
@@ -5543,7 +5545,10 @@ bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
         gfx->GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata,
                                   reinterpret_cast<char*>(texture->ImageData));
     } else {
-        SPDLOG_ERROR("G_SETTIMG_OTR_FILEPATH: Texture is null");
+        static std::unordered_set<std::string> sReportedNullTextures;
+        if (sReportedNullTextures.insert(fileName).second) {
+            SPDLOG_ERROR("G_SETTIMG_OTR_FILEPATH: Texture is null ({})", fileName);
+        }
     }
     return false;
 }
@@ -6584,6 +6589,36 @@ void Interpreter::RunGuiOnly() {
     }
 }
 
+// The longest parts of the game's own work since the last picture, the longest first. See fast/game_parts.h
+struct GamePart {
+    float ms = 0.0f;
+    char name[90] = "";
+};
+static std::array<GamePart, 6> sGameParts;
+static std::atomic<std::thread::id> sGameThread; // none while the picture is drawn
+
+static void NoteGamePart(const char* part, const char* name, float ms) {
+    constexpr float WORTH_NOTING_MS = 2.0f;
+    if (ms < WORTH_NOTING_MS || std::this_thread::get_id() != sGameThread || ms <= sGameParts.back().ms) {
+        return;
+    }
+    GamePart& entry = sGameParts.back();
+    entry.ms = ms;
+    std::snprintf(entry.name, sizeof(entry.name), name != nullptr ? "%s %s" : "%s", part, name);
+    std::stable_sort(sGameParts.begin(), sGameParts.end(),
+                     [](const GamePart& a, const GamePart& b) { return a.ms > b.ms; });
+}
+
+static std::string DescribeGameParts() {
+    std::string text;
+    for (const GamePart& part : sGameParts) {
+        if (part.ms > 0.0f) {
+            text += fmt::format("{}{} {:.1f} ms", text.empty() ? ". Longest in the game: " : ", ", part.name, part.ms);
+        }
+    }
+    return text;
+}
+
 // Called when a picture starts, for the one before
 void Interpreter::LogSlowPicture() {
     const auto now = std::chrono::steady_clock::now();
@@ -6596,15 +6631,17 @@ void Interpreter::LogSlowPicture() {
             SPDLOG_WARN(
                 "Slow picture: {:.1f} ms instead of {:.1f}. Drawing took {:.1f} ms, showing it {:.1f}, the game "
                 "{:.1f}. New in it: {} shaders {:.1f} ms, {} textures {:.1f} ms, {} files {:.1f} ms, {} meshes "
-                "{:.1f} ms",
+                "{:.1f} ms{}",
                 time, mUsualPictureTime, mPictureDrawTime, mPictureShowTime, time - mPictureDrawTime - mPictureShowTime,
                 w.shaders.count, w.shaders.ms, w.textures.count, w.textures.ms, w.files.count, w.files.ms,
-                w.meshes.count, w.meshes.ms);
+                w.meshes.count, w.meshes.ms, DescribeGameParts());
         }
         mUsualPictureTime += (std::min(time, 3.0f * mUsualPictureTime) - mUsualPictureTime) * 0.05f;
     }
     mPictureStart = now;
     gFirstTimeWorks = {};
+    sGameParts = {};
+    sGameThread = std::thread::id(); // until the picture is drawn
 }
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
@@ -6682,6 +6719,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
 
         assert(0 && "active framebuffer was never reset back to original");
     }
+    sGameThread = std::this_thread::get_id();
     mPictureDrawTime =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - mPictureStart).count();
 }
@@ -7042,6 +7080,15 @@ extern "C" void gfx_set_ambient_boost(float level) {
 // How bright the light is that is painted on rooms without lighting, 1 = as painted.
 extern "C" void gfx_set_scene_brightness(float level) {
     Fast::sSceneBrightness = std::log2(std::clamp(level, 0.05f, 2.0f));
+}
+
+// See game_parts.h
+extern "C" double gfx_part_start(void) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+extern "C" void gfx_part_end(const char* part, const char* name, double start) {
+    Fast::NoteGamePart(part, name, (float)(gfx_part_start() - start));
 }
 
 // What the graphics card needs for a frame and, as part of that, for the shadow maps, in milliseconds. 0 = unknown

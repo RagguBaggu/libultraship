@@ -8,6 +8,7 @@
 #include "ship/utils/Utils.h"
 #include "ship/config/ConsoleVariable.h"
 #include "ship/Context.h"
+#include "fast/game_parts.h"
 
 namespace Ship {
 
@@ -232,7 +233,9 @@ ResourceManager::LoadResourceAsync(const std::string& filePath, bool loadExact, 
 
 std::shared_ptr<IResource> ResourceManager::LoadResource(const ResourceIdentifier& identifier, bool loadExact,
                                                          std::shared_ptr<ResourceInitData> initData) {
+    const double partStart = gfx_part_start();
     auto resource = LoadResourceAsync(identifier, loadExact, BS::pr::highest, initData).get();
+    gfx_part_end("file", identifier.Path.c_str(), partStart); // the caller had to wait for it
     if (resource == nullptr) {
         SPDLOG_TRACE("Failed to load resource file at path {}", identifier.Path);
     }
