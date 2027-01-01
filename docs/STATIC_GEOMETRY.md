@@ -94,3 +94,7 @@ If you change `GfxSpVertex` or `PackVertex`, change `FillStaticConstants` and bo
   triangle that uses it. `PrepareTriState` now does the first once per run, and `mPackedVertices` keeps the second. This
   helps everything that is not static, too.
 - The depth function depends on the decal mode, but wasn't set again when only the decal mode changed.
+
+## What builds on this
+
+Shadows, torches, reflections, water, fog and grass: [SCENE_EFFECTS.md](SCENE_EFFECTS.md).
