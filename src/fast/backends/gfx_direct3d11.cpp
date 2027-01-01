@@ -785,9 +785,25 @@ void GfxRenderingAPIDX11::ApplyDrawState() {
 }
 
 void GfxRenderingAPIDX11::ApplyBlendState() {
-    if (mLastBlendState.Get() != mShaderProgram->blend_state.Get()) {
-        mLastBlendState = mShaderProgram->blend_state.Get();
-        mContext->OMSetBlendState(mShaderProgram->blend_state.Get(), 0, 0xFFFFFFFF);
+    ID3D11BlendState* state = mShaderProgram->blend_state.Get();
+    if (mAddsLight) {
+        if (mAddingBlendState == nullptr) {
+            D3D11_BLEND_DESC desc = {};
+            desc.RenderTarget[0].BlendEnable = true;
+            desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            desc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+            desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+            desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO; // It stays 1, as everywhere
+            desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+            desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            ThrowIfFailed(mDevice->CreateBlendState(&desc, mAddingBlendState.GetAddressOf()));
+        }
+        state = mAddingBlendState.Get();
+    }
+    if (mLastBlendState.Get() != state) {
+        mLastBlendState = state;
+        mContext->OMSetBlendState(state, 0, 0xFFFFFFFF);
     }
 }
 
@@ -815,8 +831,8 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->IASetInputLayout(mShaderProgram->input_layout.Get());
         mContext->VSSetShader(mShaderProgram->vertex_shader.Get(), 0, 0);
         mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
-        ApplyBlendState();
     }
+    ApplyBlendState(); // The same shader can cover, or add light
 
     if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
         mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;

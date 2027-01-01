@@ -639,6 +639,10 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
     }
 }
 
+void GfxRenderingAPIOGL::SetAddsLight(bool addsLight) {
+    glBlendFunc(GL_SRC_ALPHA, addsLight ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+}
+
 void GfxRenderingAPIOGL::ApplyDepthState() {
     // The depth function depends on the decal mode too
     if (mCurrentDepthTest != mLastDepthTest || mCurrentDepthMask != mLastDepthMask ||

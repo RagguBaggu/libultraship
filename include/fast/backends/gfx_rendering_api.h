@@ -224,6 +224,11 @@ class GfxRenderingAPI {
     virtual void SetViewport(int x, int y, int width, int height) = 0;
     virtual void SetScissor(int x, int y, int width, int height) = 0;
     virtual void SetUseAlpha(bool useAlpha) = 0;
+    // What is drawn next is added to the picture, as light is, and doesn't cover it. A backend without this keeps
+    // covering.
+    virtual void SetAddsLight(bool addsLight) {
+        mAddsLight = addsLight;
+    }
     virtual void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) = 0;
 
     // Meshes that stay on the graphics card. A backend without support keeps these defaults, and the interpreter
@@ -307,6 +312,7 @@ class GfxRenderingAPI {
     int8_t mCurrentDepthTest = 0;
     int8_t mCurrentDepthMask = 0;
     int8_t mCurrentZmodeDecal = 0;
+    bool mAddsLight = false;
     int8_t mLastDepthTest = -1;
     int8_t mLastDepthMask = -1;
     int8_t mLastZmodeDecal = -1;

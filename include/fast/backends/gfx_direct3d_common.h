@@ -341,6 +341,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     struct ShaderProgramD3D11* mLastShaderProgram = nullptr;
     uint32_t mLastVertexBufferStride = 0;
     Microsoft::WRL::ComPtr<ID3D11BlendState> mLastBlendState = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> mAddingBlendState = nullptr; // see SetAddsLight
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mLastResourceViews[SHADER_MAX_TEXTURES] = { nullptr, nullptr };
     Microsoft::WRL::ComPtr<ID3D11SamplerState> mLastSamplerStates[SHADER_MAX_TEXTURES] = { nullptr, nullptr };
 

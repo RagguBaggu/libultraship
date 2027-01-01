@@ -2059,10 +2059,19 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     mPackedVertices[vtx_idx].generation = 0;
 }
 
+// Colour times alpha on top of what is in the picture, for fire and other light, in the first or the second cycle. The
+// render mode for it is in docs/SCENE_EFFECTS.md, "Light that is added".
+static bool AddsToPicture(uint32_t mode) {
+    constexpr uint32_t mask = GBL_c2(3, 3, 3, 3);
+    constexpr uint32_t adds = GBL_c2(G_BL_CLR_IN, G_BL_A_IN, G_BL_CLR_MEM, G_BL_1);
+    return (mode & mask) == adds || (mode & (mask << 2)) == adds << 2;
+}
+
 // In the first or the second cycle
 static bool BlendsIntoPicture(uint32_t mode) {
     return ((mode & (3 << 20)) == (G_BL_CLR_MEM << 20) && (mode & (3 << 16)) == (G_BL_1MA << 16)) ||
-           ((mode & (3 << 22)) == (G_BL_CLR_MEM << 22) && (mode & (3 << 18)) == (G_BL_1MA << 18));
+           ((mode & (3 << 22)) == (G_BL_CLR_MEM << 22) && (mode & (3 << 18)) == (G_BL_1MA << 18)) ||
+           AddsToPicture(mode);
 }
 
 // Works out everything a triangle needs from the RDP and RSP state, and passes changes on to the backend: depth, decal
@@ -2325,6 +2334,12 @@ void Interpreter::PrepareTriState(bool is_rect) {
         Flush();
         mRapi->SetUseAlpha(use_alpha);
         mRenderingState.alpha_blend = use_alpha;
+    }
+    const bool addsLight = AddsToPicture(mRdp->other_mode_l);
+    if (addsLight != mRenderingState.adds_light) {
+        Flush();
+        mRapi->SetAddsLight(addsLight);
+        mRenderingState.adds_light = addsLight;
     }
     mRapi->ShaderGetInfo(prg, &ts.numInputs, ts.usedTextures);
     ts.clip = mRapi->GetClipParameters();
