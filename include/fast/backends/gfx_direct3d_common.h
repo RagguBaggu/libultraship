@@ -18,6 +18,7 @@
 #include "../BackgroundWorkers.h"
 #include "gfx_direct3d11_floor_fog.h"
 #include "gfx_direct3d11_ice_mirror.h"
+#include "gfx_direct3d11_water.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
 
@@ -101,8 +102,9 @@ struct ShaderProgramD3D11 {
     // Made when first needed. Static meshes, which are kept on the graphics card: [0] plain, +SUN with shadows of the
     // sun, +POINTS with point lights. +TRIANGLES is for DrawShadowedTriangles. +MIRROR has only a vertex shader, for
     // the mirror image on a floor, together with the pixel shader of the same kind without it. TRIANGLES + MIRROR
-    // belongs to the shaders of DrawTriangles.
-    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, MIRROR = 8, NUM_EXTRA_SHADERS = 16 };
+    // belongs to the shaders of DrawTriangles. +WATER has only a pixel shader, for the same kind of static mesh or
+    // triangles without it, see VaryNextDraw.
+    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, MIRROR = 8, WATER = 16, NUM_EXTRA_SHADERS = 20 };
     std::shared_ptr<ExtraShadersD3D11> extra_shaders[NUM_EXTRA_SHADERS];
     Microsoft::WRL::ComPtr<ID3D11InputLayout> static_input_layout;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> triangle_input_layouts[4]; // by SUN and POINTS
@@ -176,6 +178,10 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     bool StartIceMirror(const IceMirrorDraw& draw) override;
     void MirrorNextDraw(StaticMeshCull cull, bool sky, bool only_mirrored) override;
     void LayIceMirror() override;
+    std::optional<float> StartWater(const IceMirrorDraw& view) override;
+    void DrawWater(const WaterDraw& draw) override;
+    void VaryNextDraw(const WaterTextures& textures) override;
+    void DrawOpaqueWater() override;
     void GetGpuTimes(GpuTimes& times) override;
     void DrawShadowMaps(const ShadowConstants& constants,
                         const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
@@ -216,6 +222,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 
   private:
     friend class IceMirrorD3D11;
+    friend class WaterD3D11;
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
     float DecalDepthBias() const;
@@ -234,6 +241,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     static StaticMeshConstants ShadowedTriangleConstants(uint8_t shade_inputs, uint32_t lights);
     void SetCull(StaticMeshCull cull);
     void ForgetDrawState();
+    template <class Draw> void TimeMirror(const Draw& draw);
 
     HMODULE mDX11Module;
 
@@ -376,11 +384,15 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     std::unique_ptr<FloorFogD3D11> mFloorFog; // made when first needed
 
     std::unique_ptr<IceMirrorD3D11> mIceMirror; // the same
+    std::unique_ptr<WaterD3D11> mWater;
     struct {
         bool on = false; // the next draw is kept for the mirror image
         StaticMeshCull cull;
         bool sky, only_mirrored;
     } mMirrorNext;
+    WaterTextures mVaryNext; // the same for VaryNextDraw
+    bool StartVaried(int kind);
+    void EndVaried();
 
     // The last member, so that they stop before anything they use is gone
     BackgroundWorkers mShaderWorkers{ 4,
@@ -392,7 +404,7 @@ std::optional<std::string> dx_include_fs(const std::string& path);
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
                                              bool include_root_signature, bool three_point_filtering, bool use_srgb,
-                                             bool sun_shadows = false, bool point_lights = false);
+                                             bool sun_shadows = false, bool point_lights = false, bool water = false);
 } // namespace Fast
 #endif
 #endif

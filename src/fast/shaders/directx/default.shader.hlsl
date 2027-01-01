@@ -359,6 +359,48 @@ float4 tex2D3PointFilter(in Texture2D tex, in SamplerState tSampler, in float2 t
 }
 @end
 
+@if(o_water)
+// Water without the pattern of a texture that repeats: every pixel mixes up to three pieces of the same texture, which
+// were cut out at random places. The pieces lie on a grid of triangles, about half as large as the texture, and move
+// with it.
+cbuffer WaterTexturesCB : register(b7) {
+    int4 water_moved[2]; // see WaterTextures
+}
+
+float2 RandomPlace(int2 number) {
+    uint2 a = asuint(number) * uint2(1597334677u, 3812015801u);
+    uint b = (a.x ^ a.y) * 1597334677u;
+    b ^= b >> 15;
+    b *= 2246822519u;
+    b ^= b >> 13;
+    return float2(b & 0xFFFF, b >> 16) / 65536.0;
+}
+
+float4 VariedTexture(Texture2D tex, SamplerState repeats, float2 at, int2 moved) {
+    float2 along_x = ddx(at);
+    float2 along_y = ddy(at);
+    // The way back by whole repeats doesn't change the texture, but the grid would jump. As a whole number it stays exact.
+    float2 grid = float2(at.x, at.x + at.y);
+    float2 corner = floor(grid);
+    float2 in_cell = grid - corner;
+    int2 first = int2(corner) + int2(moved.x, moved.x + moved.y);
+    bool right = in_cell.x > in_cell.y;
+    float large = max(in_cell.x, in_cell.y);
+    float small = min(in_cell.x, in_cell.y);
+    float3 weights = float3(1.0 - large, large - small, small);
+    weights *= weights;
+    weights *= weights; // narrow seams: a mixture has less contrast
+    weights /= weights.x + weights.y + weights.z;
+    float4 a = tex.SampleGrad(repeats, at + RandomPlace(first), along_x, along_y);
+    float4 b = tex.SampleGrad(repeats, at + RandomPlace(first + (right ? int2(1, 0) : int2(0, 1))), along_x, along_y);
+    float4 c = tex.SampleGrad(repeats, at + RandomPlace(first + 1), along_x, along_y);
+    // Gives the seams the contrast of the texture again
+    float4 mean = tex.SampleLevel(repeats, at, 16.0);
+    float4 mixed = (a - mean) * weights.x + (b - mean) * weights.y + (c - mean) * weights.z;
+    return saturate(mean + mixed / sqrt(dot(weights, weights)));
+}
+@end
+
 @if(o_prim_depth)
 cbuffer PerPrimDepthCB : register(b2) {
     float prim_depth;
@@ -592,7 +634,9 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                 @end
             @end
 
-            @if(o_three_point_filtering)
+            @if(o_water && !s && !t && !o_masks[i])
+                float4 texVal@{i} = VariedTexture(g_texture@{i}, g_sampler@{i}, tc@{i}, water_moved[@{i}].xy);
+            @elseif(o_three_point_filtering)
                 float4 texVal@{i};
                 if (textures[@{i}].linear_filtering) {
                     @if(o_masks[i])

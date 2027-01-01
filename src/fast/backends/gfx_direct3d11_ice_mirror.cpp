@@ -23,7 +23,6 @@ constexpr UINT IMAGE_SAMPLES = 4;
 constexpr UINT TURN_REGISTER = 7;
 constexpr UINT FIRST_SIZE = 2 << 20, LARGEST_SIZE = 64 << 20; // of the buffers for corners, in bytes
 constexpr int NOISE_SIZE = 256;
-constexpr float CUT = 0.6f; // The image shows nothing that is less than this above the mirror
 
 // What the vertex shaders of the mirror image do in addition. See IceMirrorDraw for the numbers.
 constexpr const char* TURN = R"(
@@ -337,7 +336,7 @@ bool IceMirrorD3D11::Start(const IceMirrorDraw& draw) {
         part->view = draw;
         part->picture = mApi.mPicture;
     }
-    mLaid = false;
+    mMade = mLaid = false;
     return true;
 }
 
@@ -361,7 +360,7 @@ UINT IceMirrorD3D11::Put(Corners& corners, const void* data, UINT size) {
 
 // The current state of the renderer
 IceMirrorD3D11::Kept& IceMirrorD3D11::Add(const Shaders& shaders, StaticMeshCull cull, bool sky) {
-    Part& part = mLaid ? mAfter[mCurrentAfter] : mBefore;
+    Part& part = mMade ? mAfter[mCurrentAfter] : mBefore;
     Kept& kept = part.kept.emplace_back();
     kept.program = mApi.mShaderProgram;
     kept.shaders = shaders;
@@ -397,7 +396,7 @@ bool IceMirrorD3D11::KeepTriangles(const Shaders& shaders, StaticMeshCull cull, 
     if ((program->shader_id1 & SHADER_OPT(PRIM_DEPTH)) != 0) {
         return false;
     }
-    Part& part = mLaid ? mAfter[mCurrentAfter] : mBefore;
+    Part& part = mMade ? mAfter[mCurrentAfter] : mBefore;
     const UINT count = (UINT)triangles * 3;
     const UINT strides[2] = { program->numFloats * (UINT)sizeof(float),
                               shadowed != nullptr ? (UINT)(shadowed->floats * sizeof(float)) : 0 };
@@ -447,7 +446,7 @@ void IceMirrorD3D11::KeepMesh(const Shaders& shaders, StaticMeshCull cull, bool 
         return;
     }
     Kept& kept = Add(shaders, cull, sky);
-    Part& part = mLaid ? mAfter[mCurrentAfter] : mBefore;
+    Part& part = mMade ? mAfter[mCurrentAfter] : mBefore;
     kept.mesh = mesh;
     kept.constants = (uint32_t)part.constants.size();
     part.constants.push_back(constants);
@@ -481,11 +480,11 @@ void IceMirrorD3D11::DrawPart(const Part& part) {
             std::copy_n(kept.sky ? view.overEye : view.height, 4, constants.height);
             std::copy_n(view.up, 4, constants.up);
             if (!kept.sky) {
-                // Not the floor itself, nor what lies on it like the shadows of characters
                 std::copy_n(view.height, 4, constants.cut);
                 for (int i = 0; i < 4; i++) {
-                    constants.cut[i] -= CUT * view.toWorld[3][i];
+                    constants.cut[i] -= view.cut * view.toWorld[3][i];
                 }
+                constants.cut[3] += view.cutAway;
             }
             mApi.UploadBuffer(mTurnConstants.Get(), &constants, sizeof(constants));
         }
@@ -598,18 +597,49 @@ void IceMirrorD3D11::DrawImage() {
     context->GenerateMips(mImageView.Get());
 }
 
-void IceMirrorD3D11::Lay() {
-    ID3D11DeviceContext* context = mApi.mContext.Get();
-    const FramebufferDX11& fb = mApi.mFrameBuffers[mApi.mCurrentFramebuffer];
-    const TextureData& picture = mApi.mTextures[fb.texture_id];
-    const LayShaders& shaders = GetLayShaders(fb.msaa_level);
-    if (mLaid || mBefore.picture != mApi.mPicture || shaders.state != 1) {
-        return;
+// Draws the image of what was kept so far, once in a picture. False: there is none in this one. The state of the device
+// context is changed.
+bool IceMirrorD3D11::MakeImage() {
+    if (mBefore.picture != mApi.mPicture) {
+        return false;
     }
-    mLaid = true;
+    if (mMade) {
+        return true;
+    }
+    const FramebufferDX11& fb = mApi.mFrameBuffers[mApi.mCurrentFramebuffer];
+    const LayShaders& shaders = GetLayShaders(fb.msaa_level);
+    if (shaders.state != 1) {
+        return false;
+    }
+    mMade = true;
+    const TextureData& picture = mApi.mTextures[fb.texture_id];
     MakeTargets((picture.width + 1) / 2, (picture.height + 1) / 2);
     DrawImage();
 
+    ID3D11DeviceContext* context = mApi.mContext.Get();
+    UploadLayConstants();
+    const D3D11_VIEWPORT whole = { 0.0f, 0.0f, (float)mWidth, (float)mHeight, 0.0f, 1.0f };
+    const D3D11_RECT whole_rect = { 0, 0, (LONG)mWidth, (LONG)mHeight };
+    ID3D11ShaderResourceView* const none = nullptr;
+    context->RSSetState(Rasterizer(false, StaticMeshCull::None));
+    context->OMSetDepthStencilState(DepthState(0), 0);
+    context->IASetInputLayout(nullptr);
+    context->VSSetShader(shaders.vertex.Get(), nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, mLayConstants.GetAddressOf());
+    context->OMSetRenderTargets(1, mNearTarget.GetAddressOf(), nullptr);
+    context->RSSetViewports(1, &whole);
+    context->RSSetScissorRects(1, &whole_rect);
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->PSSetShader(shaders.nearness.Get(), nullptr, 0);
+    context->PSSetShaderResources(4, 1, mDepthView.GetAddressOf());
+    context->Draw(3, 0);
+    context->PSSetShaderResources(4, 1, &none);
+    context->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(), nullptr);
+    context->GenerateMips(mNearView.Get());
+    return true;
+}
+
+void IceMirrorD3D11::UploadLayConstants() {
     const IceMirrorDraw& view = mBefore.view;
     const IceMirror& mirror = view.mirror;
     const D3D11_VIEWPORT& viewport = mApi.mViewport;
@@ -630,29 +660,27 @@ void IceMirrorD3D11::Lay() {
     memcpy(constants.view, place, sizeof(place));
     memcpy(constants.size, size, sizeof(size));
     mApi.UploadBuffer(mLayConstants.Get(), &constants, sizeof(constants));
+}
 
-    ID3D11ShaderResourceView* const none[5] = {}; // for what becomes a target
+void IceMirrorD3D11::Lay() {
+    if (mLaid || !MakeImage()) {
+        return;
+    }
+    mLaid = true;
+    ID3D11DeviceContext* context = mApi.mContext.Get();
+    const FramebufferDX11& fb = mApi.mFrameBuffers[mApi.mCurrentFramebuffer];
+    const LayShaders& shaders = GetLayShaders(fb.msaa_level);
+
+    ID3D11ShaderResourceView* const none[4] = {}; // for what becomes a target
     ID3D11SamplerState* const samplers[2] = { mSamplers[0].Get(), mSamplers[1].Get() };
-    const D3D11_VIEWPORT whole = { 0.0f, 0.0f, (float)mWidth, (float)mHeight, 0.0f, 1.0f };
-    const D3D11_RECT whole_rect = { 0, 0, (LONG)mWidth, (LONG)mHeight };
     context->RSSetState(Rasterizer(false, StaticMeshCull::None));
     context->OMSetDepthStencilState(DepthState(0), 0);
     context->IASetInputLayout(nullptr);
     context->VSSetShader(shaders.vertex.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, mLayConstants.GetAddressOf());
     context->PSSetSamplers(0, 2, samplers);
-
-    context->OMSetRenderTargets(1, mNearTarget.GetAddressOf(), nullptr);
-    context->RSSetViewports(1, &whole);
-    context->RSSetScissorRects(1, &whole_rect);
-    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-    context->PSSetShader(shaders.nearness.Get(), nullptr, 0);
-    context->PSSetShaderResources(4, 1, mDepthView.GetAddressOf());
-    context->Draw(3, 0);
-
     context->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(), nullptr); // its depth is read
-    context->GenerateMips(mNearView.Get());
-    context->RSSetViewports(1, &viewport);
+    context->RSSetViewports(1, &mApi.mViewport);
     context->RSSetScissorRects(1, &mApi.mScissor);
     context->OMSetBlendState(mBlend.Get(), nullptr, 0xFFFFFFFF);
     context->PSSetShader(shaders.lay.Get(), nullptr, 0);
@@ -660,7 +688,7 @@ void IceMirrorD3D11::Lay() {
                                                 mNoise.Get() };
     context->PSSetShaderResources(0, 4, maps);
     context->Draw(3, 0);
-    context->PSSetShaderResources(0, 5, none);
+    context->PSSetShaderResources(0, 4, none);
 }
 
 } // namespace Fast

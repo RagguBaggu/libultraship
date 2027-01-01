@@ -53,6 +53,7 @@ class IceMirrorD3D11 {
     void Forget();
 
   private:
+    friend class WaterD3D11; // It shows the same image.
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
     struct Kept {
@@ -106,16 +107,18 @@ class IceMirrorD3D11 {
     Kept& Add(const Shaders& shaders, StaticMeshCull cull, bool sky);
     void DrawPart(const Part& part);
     void DrawImage();
+    bool MakeImage();
+    void UploadLayConstants();
     ID3D11DepthStencilState* DepthState(uint8_t depth);
     ID3D11RasterizerState* Rasterizer(bool decal, StaticMeshCull cull);
 
     GfxRenderingAPIDX11& mApi;
     std::string mSource;
 
-    Part mBefore;          // this picture until Lay
+    Part mBefore;          // this picture until the image is made
     Part mAfter[2];        // and after it, for the next one
     int mCurrentAfter = 0; // which of them is being filled
-    bool mLaid = false;
+    bool mMade = false, mLaid = false;
 
     // What is set while the image is drawn
     ID3D11ShaderResourceView* mTextures[SHADER_MAX_TEXTURES] = {};

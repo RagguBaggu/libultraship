@@ -173,6 +173,9 @@ void Interpreter::Flush() {
         if (mBufMirrored.has_value()) {
             MirrorNextDraw(*mBufMirrored, false);
         }
+        if (mBufWaterTextures.on) {
+            mRapi->VaryNextDraw(mBufWaterTextures);
+        }
         if (mBufShadeInputs != 0) {
             mRapi->DrawShadowedTriangles(
                 mBufVbo, mBufVboLen, mBufVboNumTris,
@@ -186,6 +189,12 @@ void Interpreter::Flush() {
         }
         mBufVboLen = 0;
         mBufVboNumTris = 0;
+        if (!mWater.corners.empty()) {
+            mWater.draw.corners = mWater.corners.data();
+            mWater.draw.count = mWater.corners.size();
+            mRapi->DrawWater(mWater.draw);
+            mWater.corners.clear();
+        }
     }
 }
 
@@ -2034,7 +2043,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->mirror[1] = y - down * up[1];
             d->mirror[2] = w - down * up[3];
             d->mirror_rej = ClipRejection(d->mirror[0], d->mirror[1], z - down * up[2], d->mirror[2]) |
-                            (height < 0.0f ? 64 : 0); // below the floor
+                            (height < mMirror.lowest - mMirror.lowestAway * w ? 64 : 0); // below the floor
         }
 
         d->x = x;
@@ -2379,6 +2388,8 @@ void Interpreter::PrepareTriState(bool is_rect) {
                 comb->shader_input_mapping[k][j] == G_CCMUX_LOD_FRACTION && (mRdp->other_mode_l & G_TL_LOD);
         }
     }
+    ts.water = GetWaterKind();
+    ts.waterTextures = FollowWaterTextures();
     ts.generation++;
     ts.valid = true;
 }
@@ -2577,7 +2588,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     // If not, the whole triangle lies outside the visible area
     bool visible = (v1->clip_rej & v2->clip_rej & v3->clip_rej) == 0;
-    const bool mirrored = mMirror.on && !is_rect && v1->mirrored && v2->mirrored && v3->mirrored;
+    bool mirrored = mMirror.on && !is_rect && v1->mirrored && v2->mirrored && v3->mirrored;
     bool in_mirror = mirrored && ((v1->mirror_rej & v2->mirror_rej & v3->mirror_rej) == 0 || mMirror.sky);
     if (!visible && !in_mirror) {
         return;
@@ -2629,6 +2640,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     if (!ts.valid || is_rect) {
         PrepareTriState(is_rect);
         ts.valid = !is_rect;
+    }
+
+    if (ts.water == WaterKind::Moving && KeepWaterTriangle(v_arr, visible)) {
+        // What the water covers shows in it, but not the water itself.
+        if (!visible) {
+            return;
+        }
+        mirrored = false;
+    }
+
+    if ((ts.waterTextures.on || mBufWaterTextures.on) && ts.waterTextures != mBufWaterTextures) {
+        Flush();
+        mBufWaterTextures = ts.waterTextures;
     }
 
     const bool in_sun = !is_rect && (v1->in_sun || v2->in_sun || v3->in_sun);
@@ -2910,6 +2934,7 @@ void Interpreter::GfxDpSetTileSize(uint8_t tile, uint16_t uls, uint16_t ult, uin
     mRdp->texture_tile[tile].ult = ult;
     mRdp->texture_tile[tile].lrs = lrs;
     mRdp->texture_tile[tile].lrt = lrt;
+    mRdp->texture_tile[tile].moves = false;
     mRdp->textures_changed[0] = true;
     mRdp->textures_changed[1] = true;
 }
@@ -4276,14 +4301,13 @@ static void AddNormals(std::vector<StaticMeshVertex>& vertices, const std::vecto
     }
 }
 
-// Reads the run that starts at cmd and uploads it. It ends at the first command that is neither a vertex load nor a
-// triangle, which is where the state could change. The vertices stay as they are in the resource: position in model
-// space, colour or normal, and texture coordinates after the RSP texture scale. Everything that depends on the frame is
-// left to the vertex shader.
-StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
-    StaticRun run;
-    std::vector<StaticMeshVertex> vertices;
-    std::vector<uint32_t> indices;
+// Reads the run that starts at cmd. It ends at the first command that is neither a vertex load nor a triangle, which is
+// where the state could change. The vertices stay as they are in the resource: position in model space, colour or
+// normal, and texture coordinates after the RSP texture scale. Everything that depends on the frame is left to the
+// vertex shader.
+// False: the run isn't suitable. run.mesh, lo and hi aren't set.
+bool Interpreter::ReadStaticRun(F3DGfx* cmd, StaticRun& run, std::vector<StaticMeshVertex>& vertices,
+                                std::vector<uint32_t>& indices) const {
     std::array<uint32_t, MAX_VERTICES> slot_index{}; // for each slot of the RSP vertex buffer: its place in vertices
     bool suitable = true;
 
@@ -4349,10 +4373,20 @@ StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
     // An unsuitable run ends after the command that made it so: the rest may be suitable by itself.
     run.end = cmd;
     if (!suitable || indices.empty()) {
+        return false;
+    }
+    AddNormals(vertices, indices);
+    return true;
+}
+
+// Reads a run and uploads it.
+StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
+    StaticRun run;
+    std::vector<StaticMeshVertex> vertices;
+    std::vector<uint32_t> indices;
+    if (!ReadStaticRun(cmd, run, vertices, indices)) {
         return run;
     }
-
-    AddNormals(vertices, indices);
     // The bounds let DrawStaticRun skip runs that are out of view.
     std::fill(std::begin(run.lo), std::end(run.lo), std::numeric_limits<float>::max());
     std::fill(std::begin(run.hi), std::end(run.hi), std::numeric_limits<float>::lowest());
@@ -5042,29 +5076,39 @@ void Interpreter::DrawFloorFog(size_t area) {
 // ---- Mirror images on floors --------------------------------------------------------------------------------------
 
 static std::optional<IceMirror> sIceMirror;
+static struct {
+    std::vector<WaterArea> areas; // empty: water shows no reflections
+    WaterLook look;
+    uint32_t version = 1; // of the areas, as far as static runs depend on them
+    uint32_t place = 1;   // goes up when there are other areas
+    int calm = 0;         // so many pictures ago the height of an area changed, 0 = it was longer ago
+} sWater;
+static std::optional<float> sWaterMirror; // height of the image in this picture
+
+static bool ShowsReflections() {
+    return !sWater.areas.empty() && sWater.look.strength > 0.0f;
+}
 
 // When the camera of the scene is set, before anything is drawn
 void Interpreter::StartIceMirror() {
     Flush();
-    mMirror.on = false;
+    mMirror.on = mMirror.ice = mMirror.scene = false;
+    sWaterMirror.reset();
     float inverse[4][4];
-    if (!sIceMirror.has_value() || mFbActive || !InvertMatrix(mRsp->P_matrix, inverse) || inverse[2][3] == 0.0f) {
+    if ((!sIceMirror.has_value() && sWater.areas.empty()) || mFbActive || !InvertMatrix(mRsp->P_matrix, inverse) ||
+        inverse[2][3] == 0.0f) {
         return;
     }
     // The game keeps the view in the projection matrix. The camera is the one point with x, y and w = 0.
-    IceMirrorDraw draw = { *sIceMirror };
-    const float floor = draw.mirror.y, aspect = AdjXForAspectRatio(1.0f);
+    IceMirrorDraw draw = {};
+    const float aspect = AdjXForAspectRatio(1.0f);
     for (int i = 0; i < 3; i++) {
         draw.eye[i] = inverse[2][i] / inverse[2][3];
     }
-    if (draw.eye[1] < floor + 1.0f) {
-        return;
-    }
     // For places as in LoadedVertex: x is adjusted to the shape of the window.
-    float height[4], up[4];
+    float up[4];
     for (int i = 0; i < 4; i++) {
         const float to = i == 0 ? 1.0f / aspect : 1.0f;
-        height[i] = (inverse[i][1] - floor * inverse[i][3]) * to;
         draw.overEye[i] = (inverse[i][1] - draw.eye[1] * inverse[i][3]) * to;
         up[i] = mRsp->P_matrix[1][i] * (i == 0 ? aspect : 1.0f);
         for (int j = 0; j < 4; j++) {
@@ -5072,31 +5116,56 @@ void Interpreter::StartIceMirror() {
             draw.toPicture[i][j] = mRsp->P_matrix[j][i] * (i == 0 ? aspect : 1.0f);
         }
     }
-    memcpy(mMirror.height, height, sizeof(height));
     memcpy(mMirror.up, up, sizeof(up));
+    memcpy(mMirror.eye, draw.eye, sizeof(draw.eye));
+    memcpy(mMirror.toWorld, draw.toWorld, sizeof(draw.toWorld));
+    memcpy(mMirror.viewProjection, mRsp->P_matrix, sizeof(mMirror.viewProjection));
+    mMirror.scene = true;
     // In the picture z goes from 0 to w instead of -w to w.
     const auto from = [](float(&plane)[4]) {
         plane[3] -= plane[2];
         plane[2] *= 2.0f;
     };
-    from(height);
     from(draw.overEye);
     std::for_each(std::begin(draw.toWorld), std::end(draw.toWorld), from);
     up[2] = (up[2] + up[3]) / 2.0f;
     for (int i = 0; i < 4; i++) {
         draw.toPicture[2][i] = (draw.toPicture[2][i] + draw.toPicture[3][i]) / 2.0f;
     }
-    memcpy(draw.height, height, sizeof(height));
     memcpy(draw.up, up, sizeof(up));
 
-    memcpy(mMirror.viewProjection, mRsp->P_matrix, sizeof(mMirror.viewProjection));
-    mMirror.floor = floor;
+    mWaterPicture++;
+    if (mWaterPlace != sWater.place) {
+        mWaterPlace = sWater.place;
+        mWaterMaterials.clear();
+    }
+    // The image is for the ice, if there is any. The water shows the same one then.
+    const std::optional<float> water = ShowsReflections() ? mRapi->StartWater(draw) : std::nullopt;
+    if (sIceMirror.has_value() && draw.eye[1] >= sIceMirror->y + 1.0f) {
+        draw.mirror = *sIceMirror;
+        draw.cut = ICE_MIRROR_CUT;
+        mMirror.ice = true;
+    } else if (water.has_value() && draw.eye[1] >= *water + 1.0f) {
+        draw.mirror.y = *water;
+        draw.cut = -WATER_CUT;
+        draw.cutAway = WATER_CUT_AWAY;
+        sWaterMirror = water;
+    } else {
+        return;
+    }
+    mMirror.floor = draw.mirror.y;
+    mMirror.lowest = std::min(draw.cut, 0.0f);
+    mMirror.lowestAway = draw.cutAway;
+    for (int i = 0; i < 4; i++) {
+        mMirror.height[i] = mMirror.toWorld[1][i] - mMirror.floor * mMirror.toWorld[3][i];
+        draw.height[i] = draw.toWorld[1][i] - mMirror.floor * draw.toWorld[3][i];
+    }
     mMirror.sky = true;
     mMirror.on = mRapi->StartIceMirror(draw);
 }
 
 void Interpreter::LayIceMirror() {
-    if (!mMirror.on || mFbActive) {
+    if (!mMirror.on || !mMirror.ice || mFbActive) {
         return;
     }
     Flush();
@@ -5105,9 +5174,13 @@ void Interpreter::LayIceMirror() {
 }
 
 // Menus and things in front of the camera have a camera of their own.
-bool Interpreter::IsMirrored() const {
-    return mMirror.on && !mFbActive &&
+bool Interpreter::IsInScene() const {
+    return mMirror.scene && !mFbActive &&
            memcmp(mRsp->P_matrix, mMirror.viewProjection, sizeof(mMirror.viewProjection)) == 0;
+}
+
+bool Interpreter::IsMirrored() const {
+    return mMirror.on && IsInScene();
 }
 
 // For a draw with the current state
@@ -5125,6 +5198,389 @@ StaticMeshCull Interpreter::CullMode() const {
     }
     const bool inverted = (mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0;
     return (cull == get_attr(CULL_BACK)) != inverted ? StaticMeshCull::Back : StaticMeshCull::Front;
+}
+
+// ---- Water ---------------------------------------------------------------------------------------------------------
+
+// What the state says about shapes at the surface of a lake, see water.h
+WaterKind Interpreter::GetWaterKind() const {
+    const TriState& ts = mTriState;
+    const uint32_t mode = mRdp->other_mode_l;
+    if (sWater.areas.empty() || ts.is_rect || (mRenderingState.depth_test_and_mask & 1) == 0 ||
+        (mode & ZMODE_DEC) == ZMODE_DEC || AddsToPicture(mode)) {
+        return WaterKind::None;
+    }
+    int used = 0, moving = 0;
+    for (int t = 0; t < 2; t++) {
+        if (ts.usedTextures[t]) {
+            used++;
+            moving += mRdp->texture_tile[ts.effective_tile[t]].moves ? 1 : 0;
+        }
+    }
+    return used == 0                 ? WaterKind::None
+           : moving == used          ? WaterKind::Moving
+           : BlendsIntoPicture(mode) ? WaterKind::Still
+                                     : WaterKind::None;
+}
+
+// By its textures
+uint64_t Interpreter::WaterMaterialId() const {
+    uint64_t material = 0;
+    for (int t = 0; t < 2; t++) {
+        if (mTriState.usedTextures[t]) {
+            const uint8_t index = mRdp->texture_tile[mTriState.effective_tile[t]].tmem_index;
+            material = material * 0x9E3779B97F4A7C15ull + (uintptr_t)mRdp->loaded_texture[index].addr;
+        }
+    }
+    return material;
+}
+
+// Whether a triangle lies level at the surface of one of the areas
+static bool IsAtSurface(const float (&at)[3][3], WaterKind kind, float above) {
+    const auto [lowest, highest] = std::minmax({ at[0][1], at[1][1], at[2][1] });
+    if (highest - lowest > WATER_LEVEL) {
+        return false;
+    }
+    const auto [x0, x1] = std::minmax({ at[0][0], at[1][0], at[2][0] });
+    const auto [z0, z1] = std::minmax({ at[0][2], at[1][2], at[2][2] });
+    const float below = kind == WaterKind::Moving ? WATER_BELOW : WATER_EXACT;
+    above = kind == WaterKind::Moving ? above : WATER_EXACT;
+    return std::any_of(sWater.areas.begin(), sWater.areas.end(), [&](const WaterArea& area) {
+        return x0 >= area.x[0] - WATER_MARGIN && x1 <= area.x[1] + WATER_MARGIN && z0 >= area.z[0] - WATER_MARGIN &&
+               z1 <= area.z[1] + WATER_MARGIN && lowest - area.height >= -below && highest - area.height <= above;
+    });
+}
+
+// The normal of a triangle, on its upper side. Its length is twice the area.
+static std::array<float, 3> UpperNormal(const float (&at)[3][3]) {
+    std::array<float, 3> normal;
+    for (int i = 0; i < 3; i++) {
+        const int j = (i + 1) % 3, k = (i + 2) % 3;
+        normal[i] = (at[1][j] - at[0][j]) * (at[2][k] - at[0][k]) - (at[1][k] - at[0][k]) * (at[2][j] - at[0][j]);
+    }
+    if (normal[1] < 0.0f) {
+        for (float& n : normal) {
+            n = -n;
+        }
+    }
+    return normal;
+}
+
+// How far the reflections on a slope reach towards those on level water
+static float SlopeStrength(float up) {
+    return 0.35f + 0.65f * std::clamp((up - WATER_STEEPEST) / (0.97f - WATER_STEEPEST), 0.0f, 1.0f);
+}
+
+// Adds up how long one repeat of a texture is along s and t, for the corners of a triangle, times its size
+static void AddRepeat(const float (&at)[3][3], const float (&uv)[3][2], double size, double (&sum)[2]) {
+    const double s1 = uv[1][0] - uv[0][0], t1 = uv[1][1] - uv[0][1];
+    const double s2 = uv[2][0] - uv[0][0], t2 = uv[2][1] - uv[0][1];
+    const double area = std::fabs(s1 * t2 - s2 * t1);
+    if (area < 1e-9) {
+        return;
+    }
+    double s = 0.0, t = 0.0;
+    for (int i = 0; i < 3; i++) {
+        const double a = at[1][i] - at[0][i], b = at[2][i] - at[0][i];
+        s += (a * t2 - b * t1) * (a * t2 - b * t1);
+        t += (b * s1 - a * s2) * (b * s1 - a * s2);
+    }
+    sum[0] += std::sqrt(s) / area * size;
+    sum[1] += std::sqrt(t) / area * size;
+}
+
+// How the textures of the current state have moved, if they are known as those of water, see WaterTextures. The state
+// only says where they are now, but they never move by half a repeat from one picture to the next.
+WaterTextures Interpreter::FollowWaterTextures() {
+    if (mTriState.water != WaterKind::Moving || !mMirror.scene || mFbActive) {
+        return {};
+    }
+    const auto known = mWaterMaterials.find(WaterMaterialId());
+    if (known == mWaterMaterials.end()) {
+        return {};
+    }
+    float now[2][2]{};
+    for (int t = 0; t < 2; t++) {
+        if (mTriState.usedTextures[t]) {
+            float uv[4], clamp[4];
+            FillTextureCoordinates(t, uv, clamp);
+            now[t][0] = uv[2];
+            now[t][1] = uv[3];
+        }
+    }
+    auto& movements = known->second.movements;
+    WaterMaterial::Movement* nearest = nullptr;
+    float least = FLT_MAX;
+    for (auto& movement : movements) {
+        float distance = 0.0f;
+        for (int i = 0; i < 4; i++) {
+            const float moved = now[i / 2][i % 2] - movement.now[i / 2][i % 2];
+            distance += std::fabs(moved - std::round(moved));
+        }
+        if (movement.picture == mWaterPicture) {
+            if (memcmp(now, movement.now, sizeof(now)) == 0) {
+                return movement.textures; // the next part of the same water
+            }
+        } else if (distance < least) {
+            nearest = &movement;
+            least = distance;
+        }
+    }
+    if (nearest == nullptr) {
+        nearest = &movements.emplace_back();
+        nearest->textures.on = sWater.look.varied != 0;
+    } else {
+        for (int i = 0; i < 4; i++) {
+            nearest->textures.moved[i / 2][i % 2] -=
+                (int32_t)std::lround(now[i / 2][i % 2] - nearest->now[i / 2][i % 2]);
+        }
+    }
+    memcpy(nearest->now, now, sizeof(now));
+    nearest->picture = mWaterPicture;
+    nearest->textures.on = sWater.look.varied != 0;
+    return nearest->textures;
+}
+
+// Whether the current combiner uses the alpha of the vertices, which makes the edges of some water soft
+bool Interpreter::UsesVertexAlpha() const {
+    const TriState& ts = mTriState;
+    return ts.use_alpha && !ts.use_fog &&
+           std::any_of(ts.comb->shader_input_mapping[1], ts.comb->shader_input_mapping[1] + ts.numInputs,
+                       [](uint8_t input) { return input == G_CCMUX_SHADE; });
+}
+
+// Looks for the triangles of a run that are water. The triangle state has to be prepared.
+void Interpreter::FindWater(StaticRun& run, F3DGfx* cmd) {
+    run.waterChecked = sWater.version;
+    run.water.clear();
+    run.onlyWater = false;
+    const WaterKind kind = mTriState.water;
+    if (kind == WaterKind::None) {
+        return;
+    }
+    StaticRun again;
+    std::vector<StaticMeshVertex> vertices;
+    std::vector<uint32_t> indices;
+    if (!ReadStaticRun(cmd, again, vertices, indices)) {
+        return;
+    }
+    const float(*mtx)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
+    const auto turn = [mtx](const float(&v)[3], float move, float(&to)[3]) {
+        for (int j = 0; j < 3; j++) {
+            to[j] = v[0] * mtx[0][j] + v[1] * mtx[1][j] + v[2] * mtx[2][j] + move * mtx[3][j];
+        }
+    };
+    float uv[2][4]{}, clamp[4];
+    for (int t = 0; t < 2; t++) {
+        if (mTriState.usedTextures[t]) {
+            FillTextureCoordinates(t, uv[t], clamp);
+        }
+    }
+
+    const bool soft = UsesVertexAlpha();
+    const uint64_t material = WaterMaterialId();
+    bool known = mWaterMaterials.contains(material);
+    double total = 0.0, water = 0.0, repeat[2][2]{}, measured = 0.0;
+    std::vector<WaterCorner> slopes;
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        const StaticMeshVertex* v[3];
+        float at[3][3];
+        for (int j = 0; j < 3; j++) {
+            v[j] = &vertices[indices[i + j]];
+            turn(v[j]->pos, 1.0f, at[j]);
+        }
+        const std::array<float, 3> normal = UpperNormal(at);
+        const float size = std::hypot(normal[0], normal[1], normal[2]);
+        total += size;
+        if (size == 0.0f || normal[1] < WATER_STEEPEST * size) {
+            continue;
+        }
+        const bool level = IsAtSurface(at, kind, WATER_ABOVE);
+        if (!level && kind != WaterKind::Moving) {
+            continue;
+        }
+        if (level) {
+            measured += size;
+            for (int t = 0; t < 2; t++) {
+                const float place[3][2] = { { v[0]->uv[0] * uv[t][0], v[0]->uv[1] * uv[t][1] },
+                                            { v[1]->uv[0] * uv[t][0], v[1]->uv[1] * uv[t][1] },
+                                            { v[2]->uv[0] * uv[t][0], v[2]->uv[1] * uv[t][1] } };
+                AddRepeat(at, place, size, repeat[t]);
+            }
+        }
+        std::vector<WaterCorner>& to = level ? run.water : slopes;
+        for (int j = 0; j < 3; j++) {
+            WaterCorner& corner = to.emplace_back();
+            std::copy_n(at[j], 3, corner.world);
+            std::copy_n(v[j]->uv, 2, corner.ripples[0]);
+            const float packed[3] = { (float)v[j]->normal[0], (float)v[j]->normal[1], (float)v[j]->normal[2] };
+            float smooth[3];
+            turn(packed, 0.0f, smooth);
+            const float length = std::hypot(smooth[0], smooth[1], smooth[2]);
+            for (int k = 0; k < 3; k++) {
+                corner.normal[k] = level           ? (k == 1 ? 1.0f : 0.0f)
+                                   : length > 0.0f ? (smooth[1] < 0.0f ? -smooth[k] : smooth[k]) / length
+                                                   : normal[k] / size;
+            }
+            corner.strength = SlopeStrength(corner.normal[1]) * (soft ? v[j]->color[3] / 255.0f : 1.0f);
+        }
+        water += size;
+    }
+    if (!run.water.empty() && kind == WaterKind::Moving && !known) {
+        WaterMaterial& found = mWaterMaterials[material];
+        for (int i = 0; i < 4; i++) {
+            found.repeat[i / 2][i % 2] = (float)(repeat[i / 2][i % 2] / measured);
+        }
+        run.waterChecked = ++sWater.version; // for the slopes in other runs
+        known = true;
+    }
+    if (known) {
+        run.water.insert(run.water.end(), slopes.begin(), slopes.end());
+    }
+    run.onlyWater = !run.water.empty() && water > 0.8 * total;
+}
+
+// Where the ripples are, for texture coordinates as in LoadedVertex
+void Interpreter::PlaceRipples(WaterCorner& corner, const float (&uv)[2][4], const WaterMaterial& material,
+                               const WaterTextures& textures, const float (&at)[2]) const {
+    for (int t = 0; t < 2; t++) {
+        if (mTriState.usedTextures[t]) {
+            for (int i = 0; i < 2; i++) {
+                corner.ripples[t][i] =
+                    (at[i] * uv[t][i] + uv[t][2 + i] + (float)textures.moved[t][i]) * material.repeat[t][i];
+            }
+        } else {
+            const float moved = (float)std::fmod(sWater.look.seconds * 6.0, 1e5);
+            corner.ripples[t][0] = corner.world[0] + moved;
+            corner.ripples[t][1] = corner.world[2] - moved;
+        }
+    }
+}
+
+// What the current state says about how water is drawn
+void Interpreter::FillWaterDraw(WaterDraw& draw) const {
+    draw.opaque = !mTriState.use_alpha;
+    const bool fog = mTriState.use_fog && !mTriState.use_blend_color && (mRsp->geometry_mode & G_FOG) != 0;
+    draw.fog[0] = fog ? (float)mRsp->fog_mul : 0.0f;
+    draw.fog[1] = fog ? (float)mRsp->fog_offset : 0.0f;
+    draw.look = sWater.look;
+}
+
+// After the run itself
+void Interpreter::DrawWaterOfRun(const StaticRun& run) {
+    float uv[2][4]{}, clamp[4];
+    for (int t = 0; t < 2; t++) {
+        if (mTriState.usedTextures[t]) {
+            FillTextureCoordinates(t, uv[t], clamp);
+        }
+    }
+    static const WaterMaterial unknown{ { { 260.0f, 260.0f }, { 260.0f, 260.0f } } };
+    const auto material = mWaterMaterials.find(WaterMaterialId());
+    mWaterCorners.clear();
+    for (size_t i = 0; i < run.water.size(); i += 3) {
+        const WaterCorner* const c = &run.water[i];
+        float toEye = 0.0f; // Water isn't seen from below.
+        for (int j = 0; j < 3; j++) {
+            toEye += (mMirror.eye[j] - c->world[j]) * c->normal[j];
+        }
+        if (toEye <= 0.0f) {
+            continue;
+        }
+        for (int j = 0; j < 3; j++) {
+            WaterCorner& corner = mWaterCorners.emplace_back(c[j]);
+            PlaceRipples(corner, uv, material != mWaterMaterials.end() ? material->second : unknown,
+                         mTriState.waterTextures, c[j].ripples[0]);
+        }
+    }
+    if (!mWaterCorners.empty()) {
+        WaterDraw draw;
+        FillWaterDraw(draw);
+        draw.corners = mWaterCorners.data();
+        draw.count = mWaterCorners.size();
+        mRapi->DrawWater(draw);
+    }
+}
+
+// For water that is an actor or isn't in a static run. Returns whether the triangle is water.
+bool Interpreter::KeepWaterTriangle(const LoadedVertex* const v[3], bool visible) {
+    if (!IsInScene()) {
+        return false;
+    }
+    float at[3][3];
+    for (int i = 0; i < 3; i++) {
+        const float place[4] = { v[i]->x, v[i]->y, v[i]->z, v[i]->w };
+        float world[4]{};
+        for (int j = 0; j < 4; j++) {
+            for (int k = 0; k < 4; k++) {
+                world[j] += mMirror.toWorld[j][k] * place[k];
+            }
+        }
+        for (int j = 0; j < 3; j++) {
+            at[i][j] = world[j] / world[3];
+        }
+    }
+    const std::array<float, 3> normal = UpperNormal(at);
+    const float size = std::hypot(normal[0], normal[1], normal[2]);
+    if (size == 0.0f || normal[1] < WATER_STEEPEST * size) {
+        return false;
+    }
+    // The heights of the areas change once in a tick, but the shapes move in between, too.
+    const bool level = IsAtSurface(at, WaterKind::Moving, WATER_ABOVE + 9.0f);
+    const uint64_t material = WaterMaterialId();
+    auto known = mWaterMaterials.find(material);
+    if (known == mWaterMaterials.end() && !level) {
+        return false;
+    }
+    float uv[2][4]{}, clamp[4];
+    for (int t = 0; t < 2; t++) {
+        if (mTriState.usedTextures[t]) {
+            FillTextureCoordinates(t, uv[t], clamp);
+        }
+    }
+    if (known == mWaterMaterials.end()) {
+        known = mWaterMaterials.try_emplace(material).first;
+        for (int t = 0; t < 2; t++) {
+            const float place[3][2] = { { v[0]->u * uv[t][0], v[0]->v * uv[t][1] },
+                                        { v[1]->u * uv[t][0], v[1]->v * uv[t][1] },
+                                        { v[2]->u * uv[t][0], v[2]->v * uv[t][1] } };
+            double repeat[2]{};
+            AddRepeat(at, place, 1.0, repeat);
+            known->second.repeat[t][0] = (float)repeat[0];
+            known->second.repeat[t][1] = (float)repeat[1];
+        }
+        sWater.version++;
+    }
+    float toEye = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        toEye += (mMirror.eye[i] - at[0][i]) * normal[i];
+    }
+    if (!visible || toEye <= 0.0f || !ShowsReflections()) {
+        return true;
+    }
+    if (mWater.corners.empty()) {
+        FillWaterDraw(mWater.draw);
+    }
+    const bool soft = UsesVertexAlpha();
+    for (int i = 0; i < 3; i++) {
+        WaterCorner& corner = mWater.corners.emplace_back();
+        std::copy_n(at[i], 3, corner.world);
+        for (int j = 0; j < 3; j++) {
+            corner.normal[j] = level ? (j == 1 ? 1.0f : 0.0f) : normal[j] / size;
+        }
+        corner.strength = SlopeStrength(corner.normal[1]) * (soft ? v[i]->color.a / 255.0f : 1.0f);
+        PlaceRipples(corner, uv, known->second, mTriState.waterTextures, { v[i]->u, v[i]->v });
+    }
+    return true;
+}
+
+// Everything solid is drawn, but nothing see-through.
+void Interpreter::LayWater() {
+    if (!mMirror.scene || mFbActive || !ShowsReflections()) {
+        return;
+    }
+    Flush();
+    ApplyViewportAndScissor();
+    mRapi->DrawOpaqueWater();
 }
 
 // The triangle state has to be prepared.
@@ -5298,15 +5754,16 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         RecordShadowCaster(run, shadows);
     }
 
-    bool in_mirror = IsMirrored(), painted_mirror = false;
+    const bool in_scene = IsInScene();
+    bool in_mirror = mMirror.on && in_scene, painted_mirror = false;
     if (in_mirror) {
         float world[3][4], lo[3], hi[3];
         FillWorldMatrix(run, world, lo, hi);
         const float lowest = lo[1] - mMirror.floor, highest = hi[1] - mMirror.floor;
-        painted_mirror = lowest > ICE_MIRROR_PAINTED - 0.5f && highest < ICE_MIRROR_PAINTED + 0.5f &&
+        painted_mirror = mMirror.ice && lowest > ICE_MIRROR_PAINTED - 0.5f && highest < ICE_MIRROR_PAINTED + 0.5f &&
                          highest - lowest < 0.1f && std::min(hi[0] - lo[0], hi[2] - lo[2]) > ICE_MIRROR_PAINTED_SIZE &&
                          BlendsIntoPicture(mRdp->other_mode_l);
-        in_mirror = highest > ICE_MIRROR_FLAT;
+        in_mirror = highest > (mMirror.ice ? ICE_MIRROR_FLAT : -1.0f); // the ground under water goes on from its banks
     }
 
     // Skip the run if all corners of its bounds lie on the wrong side of one clip plane.
@@ -5357,6 +5814,10 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
             return false;
         }
         Flush(); // what came before the run is drawn before it
+        if (in_scene && run.waterChecked != sWater.version) {
+            FindWater(run, *cmd);
+        }
+        in_mirror &= !run.onlyWater;
 
         StaticMeshConstants constants{};
         FillStaticConstants(constants);
@@ -5375,7 +5836,18 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         if (in_mirror) {
             MirrorNextDraw(CullMode(), !visible);
         }
-        mRapi->DrawStaticMesh(run.mesh, constants, CullMode());
+        if (visible || in_mirror) {
+            if (mTriState.water == WaterKind::Moving && !mTriState.waterTextures.on) {
+                mTriState.waterTextures = FollowWaterTextures(); // They may have been found just now.
+            }
+            if (mTriState.waterTextures.on) {
+                mRapi->VaryNextDraw(mTriState.waterTextures);
+            }
+            mRapi->DrawStaticMesh(run.mesh, constants, CullMode());
+        }
+        if (visible && in_scene && !run.water.empty() && ShowsReflections()) {
+            DrawWaterOfRun(run);
+        }
     }
 
     // The commands of the run are skipped, so the RSP vertex buffer doesn't hold its vertices. Note where they are, in
@@ -5907,6 +6379,8 @@ bool gfx_floor_fog_handler_custom(F3DGfx** cmd0) {
 bool gfx_ice_mirror_handler_custom(F3DGfx** cmd0) {
     if ((*cmd0)->words.w1 == ICE_MIRROR_START) {
         mInstance.lock()->StartIceMirror();
+    } else if ((*cmd0)->words.w1 == ICE_MIRROR_WATER) {
+        mInstance.lock()->LayWater();
     } else {
         mInstance.lock()->LayIceMirror();
     }
@@ -6059,6 +6533,7 @@ bool gfx_set_tile_size_interp_handler_rdp(F3DGfx** cmd0) {
         ++(*cmd0);
         memcpy(&gfx->mRdp->texture_tile[tile].lrs, &(*cmd0)->words.w0, sizeof(float));
         memcpy(&gfx->mRdp->texture_tile[tile].lrt, &(*cmd0)->words.w1, sizeof(float));
+        gfx->mRdp->texture_tile[tile].moves = true;
     } else {
         ++(*cmd0);
         ++(*cmd0);
@@ -6084,6 +6559,7 @@ bool gfx_set_tile_size_lerp_handler_rdp(F3DGfx** cmd0) {
     gfx->mRdp->texture_tile[tile].ult = coords[1] + t * (coords[5] - coords[1]);
     gfx->mRdp->texture_tile[tile].lrs = coords[2] + t * (coords[6] - coords[2]);
     gfx->mRdp->texture_tile[tile].lrt = coords[3] + t * (coords[7] - coords[3]);
+    gfx->mRdp->texture_tile[tile].moves = coords[0] != coords[4] || coords[1] != coords[5];
     gfx->mRdp->textures_changed[0] = true;
     gfx->mRdp->textures_changed[1] = true;
 
@@ -6974,7 +7450,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         sShownPointShadows.clear(); // there was no static run
     }
     mPointLights = PointLights::Unknown;
-    mMirror.on = false;
+    mMirror.on = mMirror.scene = false;
     mRecordShadows = false;
     mLastShadowCasters.swap(mShadowCasters);
     mShadowCasters.clear();
@@ -7503,6 +7979,38 @@ extern "C" void gfx_get_gpu_times(float* frame, float* shadow_maps, float* floor
 // See ice_mirror.h
 extern "C" void gfx_set_ice_mirror(const IceMirror* mirror) {
     Fast::sIceMirror = mirror != nullptr ? std::optional(*mirror) : std::nullopt;
+}
+
+// See water.h
+extern "C" void gfx_set_water(const WaterArea* areas, size_t count, const WaterLook* look) {
+    auto& water = Fast::sWater;
+    const auto same_place = [](const WaterArea& a, const WaterArea& b) {
+        return a.x[0] == b.x[0] && a.x[1] == b.x[1] && a.z[0] == b.z[0] && a.z[1] == b.z[1];
+    };
+    if (look != nullptr) {
+        water.look = *look;
+    }
+    if (count != water.areas.size() || !std::equal(areas, areas + count, water.areas.begin(), same_place)) {
+        water.version++;
+        water.place++;
+        water.calm = 0;
+    } else if (!std::equal(areas, areas + count, water.areas.begin(),
+                           [](const WaterArea& a, const WaterArea& b) { return a.height == b.height; })) {
+        water.calm = 1;
+    } else if (water.calm > 0 && ++water.calm > 60) {
+        // The level parts of the rooms are only looked at again when the water stands still.
+        water.version++;
+        water.calm = 0;
+    }
+    water.areas.assign(areas, areas + count);
+}
+
+extern "C" int gfx_get_water_mirror(float* height) {
+    if (!Fast::sWaterMirror.has_value()) {
+        return 0;
+    }
+    *height = *Fast::sWaterMirror;
+    return 1;
 }
 
 // See floor_fog.h

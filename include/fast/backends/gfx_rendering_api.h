@@ -4,12 +4,14 @@
 
 #include <chrono>
 
+#include <optional>
 #include <unordered_map>
 #include <set>
 #include <vector>
 #include "imconfig.h"
 #include "fast/floor_fog.h"
 #include "fast/ice_mirror.h"
+#include "fast/water.h"
 
 namespace Fast {
 struct ShaderProgram;
@@ -312,6 +314,20 @@ class GfxRenderingAPI {
     // Lays the image onto the floor. The drawing state is the same afterwards. What is kept from now on shows in the
     // image of the next frame.
     virtual void LayIceMirror() {
+    }
+    // Water that shows the same mirror image. Called when the camera is set, before StartIceMirror. Returns the height
+    // of the water of which most was seen lately, for the image, or nothing.
+    virtual std::optional<float> StartWater(const IceMirrorDraw& view) {
+        return std::nullopt;
+    }
+    // Lays the reflections over water that has been drawn. The drawing state is the same afterwards.
+    virtual void DrawWater(const WaterDraw& draw) {
+    }
+    // The next draw is water and shouldn't show how its textures repeat.
+    virtual void VaryNextDraw(const WaterTextures& textures) {
+    }
+    // Everything solid has been drawn, so opaque water can get its reflections, too.
+    virtual void DrawOpaqueWater() {
     }
     virtual void GetGpuTimes(GpuTimes& times) {
         times = {};

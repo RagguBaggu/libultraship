@@ -311,6 +311,7 @@ struct RDP {
         uint32_t line_size_bytes;
         uint8_t palette;
         uint8_t tmem_index; // 0 or 1 for offset 0 kB or offset 2 kB, respectively
+        bool moves;         // the game moves the texture over the shape, see gfx_set_tile_size_lerp_handler_rdp
     } texture_tile[8];
     bool textures_changed[2];
 
@@ -388,6 +389,13 @@ struct MaskedTextureEntry {
 };
 
 // Everything GfxSpTri1 derives from the RDP/RSP state. It only changes between runs of triangles.
+// What the state says about a shape that lies where water is, see water.h
+enum class WaterKind : uint8_t {
+    None,
+    Still,  // see-through: it is water if it lies exactly at the surface
+    Moving, // all of its textures move
+};
+
 struct TriState {
     bool valid = false; // false after any command that could change it, see gfx_step
     bool is_rect, use_alpha, use_fog, use_blend_color, use_grayscale;
@@ -401,6 +409,8 @@ struct TriState {
     uint32_t effective_tile[2];
     ColorCombiner* comb;
     GfxClipParameters clip;
+    WaterKind water = WaterKind::None;
+    WaterTextures waterTextures;
     uint64_t generation = 0; // counts up with every PrepareTriState, tells which packed vertices are still good
 };
 
@@ -423,6 +433,9 @@ struct StaticRun {
     std::vector<std::pair<const F3DVtx*, size_t>> sources; // the vertices it was made from, to notice when they change
     std::array<const F3DVtx*, MAX_VERTICES> slots{};       // what the run leaves in the RSP vertex buffer
     bool prepared = false;                                 // it has been in view, or its shaders have been asked for
+    uint32_t waterChecked = 0;                             // for which version of the areas these are right
+    std::vector<WaterCorner> water;                        // the triangles that are water, in the world
+    bool onlyWater = false;                                // nearly all of them are
 };
 
 // The texture scale is part of the key because it is applied before the vertices are stored.
@@ -590,6 +603,7 @@ class Interpreter {
     void DrawFloorFog(size_t area);
     void StartIceMirror();
     void LayIceMirror();
+    void LayWater();
     // For comparing both ways. Games switch it per draw with G_EX_STATIC_GEOMETRY instead.
     void SetStaticGeometryEnabled(bool enabled);
     size_t StaticRunCount() const {
@@ -608,6 +622,8 @@ class Interpreter {
 
   private:
     StaticRun BuildStaticRun(F3DGfx* cmd);
+    bool ReadStaticRun(F3DGfx* cmd, StaticRun& run, std::vector<StaticMeshVertex>& vertices,
+                       std::vector<uint32_t>& indices) const;
     void FillStaticConstants(StaticMeshConstants& c) const;
     void FillTextureCoordinates(int t, float uv[4], float texClamp[4]) const;
     void FillWorldMatrix(const StaticRun& run, float world[3][4], float lo[3], float hi[3]) const;
@@ -642,15 +658,54 @@ class Interpreter {
     bool mRecordShadows = false;         // the sun, the moon or a point light casts shadows in this frame
     float mShadowViewProjection[4][4]{}; // of the camera that the shadow maps are made for
     struct {
-        bool on = false; // from ICE_MIRROR_START to the end of the frame
+        bool on = false;    // a mirror image is made: from ICE_MIRROR_START to the end of the frame
+        bool ice = false;   // the image is for a floor of ice
+        bool scene = false; // these three are known
         float viewProjection[4][4];
+        float eye[3];
+        float toWorld[4][4];    // see IceMirrorDraw, but for places as in LoadedVertex
         float floor;            // height of the mirror
-        float height[4], up[4]; // see IceMirrorDraw, but for places as in LoadedVertex
+        float lowest;           // what is this far above it shows in the image,
+        float lowestAway;       // and this much lower for every unit that it is away
+        float height[4], up[4]; // like toWorld
         bool sky = true;        // nothing solid has been drawn yet
     } mMirror;
+    bool IsInScene() const;
     bool IsMirrored() const;
     StaticMeshCull CullMode() const;
     void MirrorNextDraw(StaticMeshCull cull, bool onlyMirrored);
+
+    // Water, see water.h
+    struct {
+        std::vector<WaterCorner> corners; // of those triangles in mBufVbo that are water
+        WaterDraw draw;                   // the rest of what belongs to them
+    } mWater;
+    std::vector<WaterCorner> mWaterCorners; // of the current static run
+    // Textures that were found on level water
+    struct WaterMaterial {
+        float repeat[2][2]; // how long one of both textures is in the world, along s and t
+        // How far draws with these textures have moved them. They may do it at different speeds.
+        struct Movement {
+            float now[2][2]; // in repeats
+            WaterTextures textures;
+            uint32_t picture;
+        };
+        std::vector<Movement> movements;
+    };
+    std::unordered_map<uint64_t, WaterMaterial> mWaterMaterials;
+    uint32_t mWaterPlace = 0;          // the areas for which that is right
+    uint32_t mWaterPicture = 0;        // counts them
+    WaterTextures mBufWaterTextures{}; // of the triangles in mBufVbo
+    WaterTextures FollowWaterTextures();
+    WaterKind GetWaterKind() const;
+    uint64_t WaterMaterialId() const;
+    bool UsesVertexAlpha() const;
+    void FindWater(StaticRun& run, F3DGfx* cmd);
+    void PlaceRipples(WaterCorner& corner, const float (&uv)[2][4], const WaterMaterial& material,
+                      const WaterTextures& textures, const float (&at)[2]) const;
+    void FillWaterDraw(WaterDraw& draw) const;
+    void DrawWaterOfRun(const StaticRun& run);
+    bool KeepWaterTriangle(const LoadedVertex* const v[3], bool visible);
     std::vector<ShadowCaster> mShadowCasters, mLastShadowCasters;
     MovingShadowCasters mMovingShadows, mLastMovingShadows;
     struct Bounds {

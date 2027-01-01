@@ -844,7 +844,11 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
     }
 
     SetCull(next.on ? next.cull : StaticMeshCull::None);
+    const bool varied = StartVaried(0);
     mContext->Draw(buf_vbo_num_tris * 3, 0);
+    if (varied) {
+        EndVaried();
+    }
 }
 
 // For the next draw, until SetCull(StaticMeshCull::None) or ApplyDrawState with another state
@@ -1000,6 +1004,14 @@ void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int ki
     }
     auto result = ExtraShadersD3D11::Ready;
     try {
+        if ((kind & ShaderProgramD3D11::WATER) != 0) {
+            const ComPtr<ID3DBlob> code = CompileShader(shaders.source, "PSMain", "ps_4_0");
+            ThrowIfFailed(mDevice->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                     shaders.pixel.GetAddressOf()));
+            shaders.state = result;
+            shaders.state.notify_all();
+            return;
+        }
         const char* entry = (kind & ShaderProgramD3D11::TRIANGLES) != 0 ? "VSMain" : "VSStatic";
         // 4.0 only allows 16 values for each corner. Some materials have more, together with those for the light.
         const char* version = mFeatureLevel >= D3D_FEATURE_LEVEL_10_1 ? "vs_4_1" : "vs_4_0";
@@ -1038,7 +1050,8 @@ const ExtraShadersD3D11* GfxRenderingAPIDX11::GetExtraShaders(ShaderProgramD3D11
         size_t numFloats;
         shaders->source = gfx_direct3d_common_build_shader(
             numFloats, cc_features, false, mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode,
-            (kind & ShaderProgramD3D11::SUN) != 0, (kind & ShaderProgramD3D11::POINTS) != 0);
+            (kind & ShaderProgramD3D11::SUN) != 0, (kind & ShaderProgramD3D11::POINTS) != 0,
+            (kind & ShaderProgramD3D11::WATER) != 0);
         if ((kind & ShaderProgramD3D11::MIRROR) != 0) {
             shaders->source = IceMirrorD3D11::MirrorVertexShaders(std::move(shaders->source));
         }
@@ -1213,7 +1226,11 @@ void GfxRenderingAPIDX11::DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
     SetCull(next.on ? next.cull : StaticMeshCull::None);
+    const bool varied = StartVaried(KindOf(*mShaderProgram, shaders));
     mContext->Draw((UINT)buf_vbo_num_tris * 3, 0);
+    if (varied) {
+        EndVaried();
+    }
 
     // DrawTriangles has to set its own shaders again.
     mLastShaderProgram = nullptr;
@@ -1812,19 +1829,86 @@ void GfxRenderingAPIDX11::MirrorNextDraw(StaticMeshCull cull, bool sky, bool onl
     mMirrorNext = { true, cull, sky, only_mirrored };
 }
 
-void GfxRenderingAPIDX11::LayIceMirror() {
+// The time that the mirror image and everything that shows it needs. draw returns whether it has changed the state.
+template <class Draw> void GfxRenderingAPIDX11::TimeMirror(const Draw& draw) {
     if (mRasterizerState == nullptr) {
         return; // nothing was drawn
     }
     auto& timer = mGpuTimer.frames[mGpuTimer.current];
-    if (mGpuTimer.running) {
+    if (mGpuTimer.running && !timer.mirror) {
         mContext->End(timer.mirror_start.Get());
     }
-    mIceMirror->Lay();
+    if (!draw()) {
+        return;
+    }
     ForgetDrawState();
-    if (mGpuTimer.running) {
+    if (mGpuTimer.running && !timer.mirror) {
         mContext->End(timer.mirror_end.Get());
         timer.mirror = true;
+    }
+}
+
+void GfxRenderingAPIDX11::LayIceMirror() {
+    TimeMirror([this]() {
+        mIceMirror->Lay();
+        return true;
+    });
+}
+
+std::optional<float> GfxRenderingAPIDX11::StartWater(const IceMirrorDraw& view) {
+    if (mFeatureLevel < D3D_FEATURE_LEVEL_11_0) {
+        return std::nullopt;
+    }
+    if (mWater == nullptr) {
+        mWater = std::make_unique<WaterD3D11>(*this);
+    }
+    return mWater->Start(view);
+}
+
+void GfxRenderingAPIDX11::DrawWater(const WaterDraw& draw) {
+    if (mWater != nullptr) {
+        TimeMirror([&]() { return mWater->Draw(draw); });
+    }
+}
+
+void GfxRenderingAPIDX11::VaryNextDraw(const WaterTextures& textures) {
+    mVaryNext = textures;
+}
+
+// Right before a draw, when everything is set for it. Changes the pixel shader for one that doesn't show how the
+// textures of water repeat, if that is asked for. kind: of the shaders that are set
+bool GfxRenderingAPIDX11::StartVaried(int kind) {
+    const WaterTextures textures = std::exchange(mVaryNext, {});
+    // Without a filter one sees the pixels of the textures, and those of the pieces wouldn't fit together.
+    if (!textures.on || mFeatureLevel < D3D_FEATURE_LEVEL_11_0 || mCurrentFilterMode == FILTER_NONE) {
+        return false;
+    }
+    const ExtraShadersD3D11* shaders = GetExtraShaders(
+        mShaderProgram, (kind & (ShaderProgramD3D11::SUN | ShaderProgramD3D11::POINTS)) | ShaderProgramD3D11::WATER,
+        When::Soon);
+    if (shaders == nullptr) {
+        return false;
+    }
+    if (mWater == nullptr) {
+        mWater = std::make_unique<WaterD3D11>(*this);
+    }
+    mWater->SetTextures(textures);
+    mContext->PSSetShader(shaders->pixel.Get(), nullptr, 0);
+    return true;
+}
+
+// The next draw sets its own again.
+void GfxRenderingAPIDX11::EndVaried() {
+    mLastShaderProgram = nullptr;
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        mLastResourceViews[i] = nullptr;
+        mLastSamplerStates[i] = nullptr;
+    }
+}
+
+void GfxRenderingAPIDX11::DrawOpaqueWater() {
+    if (mWater != nullptr) {
+        TimeMirror([this]() { return mWater->DrawOpaque(); });
     }
 }
 
@@ -1845,6 +1929,7 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
             { KindOf(*mShaderProgram, shaders), pixel_shader, mShaderProgram->static_input_layout.Get() }, cull,
             next.sky, id, constants);
         if (next.only_mirrored) {
+            mVaryNext = {};
             return;
         }
     }
@@ -1867,7 +1952,11 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
+    const bool varied = StartVaried(KindOf(*mShaderProgram, shaders));
     mContext->DrawIndexed(mesh.num_indices, 0, 0);
+    if (varied) {
+        EndVaried();
+    }
 
     // DrawTriangles has to set its own vertex buffer and shaders again.
     mLastShaderProgram = nullptr;
@@ -2455,7 +2544,7 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
                                              bool include_root_signature, bool three_point_filtering, bool use_srgb,
-                                             bool sun_shadows, bool point_lights) {
+                                             bool sun_shadows, bool point_lights, bool water) {
     raw_numFloats = 4;
 
     prism::Processor processor;
@@ -2499,6 +2588,7 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
         { "srgb_mode", use_srgb },
         { "o_sun_shadows", sun_shadows },
         { "o_point_lights", point_lights },
+        { "o_water", water },
         { "append_formula", (InvokeFunc)prism_append_formula },
         { "update_floats", (InvokeFunc)update_raw_floats },
     };

@@ -9,6 +9,7 @@
 //
 // What is drawn after the start with the same camera is kept and drawn once more, upside down and at half the size.
 // ICE_MIRROR_LAY lays that image onto the floor. What comes after it, such as flames, shows up in the next image.
+// Water shows the same image, see water.h.
 //
 // A large, flat, see-through sheet of the room that floats ICE_MIRROR_PAINTED above the mirror stands for a painted
 // reflection. It is left out while there is a real one.
@@ -21,10 +22,12 @@
 
 #define ICE_MIRROR_START 0
 #define ICE_MIRROR_LAY 1
+#define ICE_MIRROR_WATER 2 // see water.h
 
 #define ICE_MIRROR_PAINTED 2.0f        // how far above the mirror a painted reflection is, give or take 0.5
 #define ICE_MIRROR_PAINTED_SIZE 600.0f // how wide and deep it is at least. Smaller sheets are frost and signs
 #define ICE_MIRROR_FLAT 6.0f           // what a room has below this height belongs to the floor and isn't mirrored
+#define ICE_MIRROR_CUT 0.6f            // not the floor itself, nor what lies on it like the shadows of characters
 #define ICE_MIRROR_ABOVE 0.75f         // the floor that shows the image lies between this far above the mirror
 #define ICE_MIRROR_BELOW 8.0f          // and this far below it: clear ice may have stone under it
 
@@ -60,6 +63,8 @@ namespace Fast {
 // out for it: x to the right, y up, z from 0 to w.
 struct IceMirrorDraw {
     IceMirror mirror;
+    float cut;     // The image shows nothing that is less than this above the mirror,
+    float cutAway; // and so much further down for every unit that it is away.
     float eye[3];
     float height[4];       // how high it lies above the mirror: the dot product with this
     float overEye[4];      // the same for the height above the eye
