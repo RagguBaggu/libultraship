@@ -437,6 +437,7 @@ struct StaticRun {
     uint32_t waterChecked = 0;                             // for which version of the areas these are right
     std::vector<WaterCorner> water;                        // the triangles that are water, in the world
     bool onlyWater = false;                                // nearly all of them are
+    uint32_t groundKept = 0; // for which floor with grass the renderer knows it, see fast/grass.h
 };
 
 // The texture scale is part of the key because it is applied before the vertices are stored.
@@ -606,6 +607,7 @@ class Interpreter {
     void LayIceMirror();
     void LayWater();
     void DrawWaterDrops();
+    void DrawGrass();
     // For comparing both ways. Games switch it per draw with G_EX_STATIC_GEOMETRY instead.
     void SetStaticGeometryEnabled(bool enabled);
     size_t StaticRunCount() const {
@@ -629,6 +631,8 @@ class Interpreter {
     void FillStaticConstants(StaticMeshConstants& c) const;
     void FillTextureCoordinates(int t, float uv[4], float texClamp[4]) const;
     void FillWorldMatrix(const StaticRun& run, float world[3][4], float lo[3], float hi[3]) const;
+    bool CanBeGround(const StaticRun& run) const;
+    void KeepGround(StaticRun& run, const StaticMeshConstants& constants);
     void DropChangedStaticRuns();
     void ClearStaticRuns();
     std::unordered_map<StaticRunKey, StaticRun, StaticRunKeyHash> mStaticRuns;
@@ -683,6 +687,11 @@ class Interpreter {
         WaterDraw draw;                   // the rest of what belongs to them
     } mWater;
     std::vector<WaterCorner> mWaterCorners; // of the current static run
+    // The light of the ground in this picture, for the grass on it
+    struct {
+        bool known = false;
+        StaticMeshConstants constants;
+    } mGroundLight;
     // Textures that were found on level water
     struct WaterMaterial {
         float repeat[2][2]; // how long one of both textures is in the world, along s and t

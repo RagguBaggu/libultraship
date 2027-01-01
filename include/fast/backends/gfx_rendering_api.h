@@ -10,6 +10,7 @@
 #include <vector>
 #include "imconfig.h"
 #include "fast/floor_fog.h"
+#include "fast/grass.h"
 #include "fast/ice_mirror.h"
 #include "fast/water.h"
 #include "fast/water_waves.h"
@@ -217,12 +218,26 @@ class FirstTimeWorkTimer {
     const std::chrono::steady_clock::time_point mStart = std::chrono::steady_clock::now();
 };
 
+// A mesh of the room that may be part of the ground on which grass grows, see fast/grass.h
+struct GroundMesh {
+    uint32_t mesh;
+    StaticMeshConstants constants; // world is always there
+    float lo[3], hi[3];            // bounds in the world
+    bool layer;                    // it is painted on the ground, such as a path
+};
+
+struct GrassDraw {
+    StaticMeshConstants ground; // clip, fog, lights and shadows of the ground, for places in the world
+    float eye[3];
+};
+
 // What the graphics card needs for a frame and, as part of that, for some of its parts, in milliseconds. 0 = unknown
 struct GpuTimes {
     float frame = 0.0f;
     float shadowMaps = 0.0f;
     float floorFog = 0.0f;
     float iceMirror = 0.0f;
+    float grass = 0.0f;
 };
 
 class GfxRenderingAPI {
@@ -332,6 +347,15 @@ class GfxRenderingAPI {
     }
     // Everything solid has been drawn, so opaque water can get its reflections, too.
     virtual void DrawOpaqueWater() {
+    }
+    virtual bool SupportsGrass() {
+        return false;
+    }
+    // A mesh with the loaded shader program and the selected textures that may be part of the ground
+    virtual void KeepGround(const GroundMesh& mesh) {
+    }
+    // Everything solid has been drawn. The drawing state is the same afterwards.
+    virtual void DrawGrass(const GrassDraw& draw) {
     }
     virtual void GetGpuTimes(GpuTimes& times) {
         times = {};

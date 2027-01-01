@@ -24,6 +24,7 @@
 #define ICE_MIRROR_LAY 1
 #define ICE_MIRROR_WATER 2 // see water.h
 #define ICE_MIRROR_DROPS 3 // see water_waves.h
+#define ICE_MIRROR_GRASS 4 // see grass.h
 
 #define ICE_MIRROR_PAINTED 2.0f        // how far above the mirror a painted reflection is, give or take 0.5
 #define ICE_MIRROR_PAINTED_SIZE 600.0f // how wide and deep it is at least. Smaller sheets are frost and signs

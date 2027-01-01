@@ -398,6 +398,9 @@ void GfxRenderingAPIDX11::ClearShaderCache() {
     if (mIceMirror != nullptr) {
         mIceMirror->Forget();
     }
+    if (mGrass != nullptr) {
+        mGrass->Forget();
+    }
     mShaderProgramPool.clear();
 }
 
@@ -916,6 +919,9 @@ uint32_t GfxRenderingAPIDX11::CreateStaticMesh(const StaticMeshVertex* vertices,
 }
 
 void GfxRenderingAPIDX11::DeleteStaticMesh(uint32_t id) {
+    if (mGrass != nullptr) {
+        mGrass->DropGround(id);
+    }
     mStaticMeshes.erase(id);
 }
 
@@ -1004,6 +1010,18 @@ void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int ki
     }
     auto result = ExtraShadersD3D11::Ready;
     try {
+        if (kind == ShaderProgramD3D11::GROUND) {
+            shaders.vertex_code = CompileShader(shaders.source, "VSGround", "vs_4_1");
+            ThrowIfFailed(mDevice->CreateVertexShader(shaders.vertex_code->GetBufferPointer(),
+                                                      shaders.vertex_code->GetBufferSize(), nullptr,
+                                                      shaders.vertex.GetAddressOf()));
+            const ComPtr<ID3DBlob> code = CompileShader(shaders.source, "PSGround", "ps_4_0");
+            ThrowIfFailed(mDevice->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                     shaders.pixel.GetAddressOf()));
+            shaders.state = result;
+            shaders.state.notify_all();
+            return;
+        }
         if ((kind & ShaderProgramD3D11::WATER) != 0) {
             const ComPtr<ID3DBlob> code = CompileShader(shaders.source, "PSMain", "ps_4_0");
             ThrowIfFailed(mDevice->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
@@ -1045,14 +1063,17 @@ const ExtraShadersD3D11* GfxRenderingAPIDX11::GetExtraShaders(ShaderProgramD3D11
     }
     if (first) {
         shaders = std::make_shared<ExtraShadersD3D11>();
+        const bool ground = kind == ShaderProgramD3D11::GROUND;
         CCFeatures cc_features;
         gfx_cc_get_features(prg->shader_id0, prg->shader_id1, &cc_features);
         size_t numFloats;
         shaders->source = gfx_direct3d_common_build_shader(
-            numFloats, cc_features, false, mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode,
+            numFloats, cc_features, false, mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode && !ground,
             (kind & ShaderProgramD3D11::SUN) != 0, (kind & ShaderProgramD3D11::POINTS) != 0,
-            (kind & ShaderProgramD3D11::WATER) != 0);
-        if ((kind & ShaderProgramD3D11::MIRROR) != 0) {
+            (kind & ShaderProgramD3D11::WATER) != 0 && !ground);
+        if (ground) {
+            shaders->source = GrassD3D11::GroundShaders(std::move(shaders->source));
+        } else if ((kind & ShaderProgramD3D11::MIRROR) != 0) {
             shaders->source = IceMirrorD3D11::MirrorVertexShaders(std::move(shaders->source));
         }
     }
@@ -1064,6 +1085,27 @@ const ExtraShadersD3D11* GfxRenderingAPIDX11::GetExtraShaders(ShaderProgramD3D11
         mShaderWorkers.Add([this, shaders, kind]() { CompileExtraShaders(*shaders, kind); }, shaders->urgent);
     }
     return shaders->state == ExtraShadersD3D11::Ready ? shaders.get() : nullptr;
+}
+
+// The same for all static meshes that are drawn with this program. shaders: any of its shaders for them
+ID3D11InputLayout* GfxRenderingAPIDX11::GetStaticInputLayout(ShaderProgramD3D11* prg,
+                                                             const ExtraShadersD3D11& shaders) {
+    if (prg->static_input_layout == nullptr) {
+        const D3D11_INPUT_ELEMENT_DESC layout[] = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(StaticMeshVertex, pos),
+              D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(StaticMeshVertex, uv), D3D11_INPUT_PER_VERTEX_DATA,
+              0 },
+            { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(StaticMeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA,
+              0 },
+            { "NORMAL", 0, DXGI_FORMAT_R8G8B8A8_SNORM, 0, offsetof(StaticMeshVertex, normal),
+              D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        };
+        ThrowIfFailed(mDevice->CreateInputLayout(layout, ARRAYSIZE(layout), shaders.vertex_code->GetBufferPointer(),
+                                                 shaders.vertex_code->GetBufferSize(),
+                                                 prg->static_input_layout.GetAddressOf()));
+    }
+    return prg->static_input_layout.Get();
 }
 
 // Those for the kind that is asked for, or for a simpler one until they are ready
@@ -1088,21 +1130,7 @@ const ExtraShadersD3D11* GfxRenderingAPIDX11::GetStaticShaders(ShaderProgramD3D1
     if (prg->extra_shaders[kind | ShaderProgramD3D11::POINTS] == nullptr) {
         GetExtraShaders(prg, kind | ShaderProgramD3D11::POINTS, When::Later);
     }
-    if (prg->static_input_layout == nullptr) {
-        const D3D11_INPUT_ELEMENT_DESC layout[] = {
-            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(StaticMeshVertex, pos),
-              D3D11_INPUT_PER_VERTEX_DATA, 0 },
-            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(StaticMeshVertex, uv), D3D11_INPUT_PER_VERTEX_DATA,
-              0 },
-            { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(StaticMeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA,
-              0 },
-            { "NORMAL", 0, DXGI_FORMAT_R8G8B8A8_SNORM, 0, offsetof(StaticMeshVertex, normal),
-              D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        };
-        ThrowIfFailed(mDevice->CreateInputLayout(layout, ARRAYSIZE(layout), shaders->vertex_code->GetBufferPointer(),
-                                                 shaders->vertex_code->GetBufferSize(),
-                                                 prg->static_input_layout.GetAddressOf()));
-    }
+    GetStaticInputLayout(prg, *shaders);
     return shaders;
 }
 
@@ -1700,6 +1728,8 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             FAILED(mDevice->CreateQuery(&time, frame.fog_end.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&time, frame.mirror_start.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&time, frame.mirror_end.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.grass_start.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.grass_end.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&clock, frame.clock.GetAddressOf()))) {
             return;
         }
@@ -1722,6 +1752,7 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
         const UINT64 shadows = part(frame.shadows, frame.shadows_start.Get(), frame.shadows_end.Get());
         const UINT64 fog = part(frame.fog, frame.fog_start.Get(), frame.fog_end.Get());
         const UINT64 mirror = part(frame.mirror, frame.mirror_start.Get(), frame.mirror_end.Get());
+        const UINT64 grass = part(frame.grass, frame.grass_start.Get(), frame.grass_end.Get());
         frame.pending = false;
         if (!clock.Disjoint && clock.Frequency != 0) {
             const auto smooth = [&clock](float& ms, UINT64 ticks) {
@@ -1731,11 +1762,12 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             smooth(mGpuTimer.times.shadowMaps, shadows);
             smooth(mGpuTimer.times.floorFog, fog);
             smooth(mGpuTimer.times.iceMirror, mirror);
+            smooth(mGpuTimer.times.grass, grass);
         }
     }
     mContext->Begin(frame.clock.Get());
     mContext->End(frame.start.Get());
-    frame.shadows = frame.fog = frame.mirror = false;
+    frame.shadows = frame.fog = frame.mirror = frame.grass = false;
     mGpuTimer.running = true;
 }
 
@@ -1915,6 +1947,36 @@ void GfxRenderingAPIDX11::DrawOpaqueWater() {
 void GfxRenderingAPIDX11::DrawWaterDrops() {
     if (mWater != nullptr) {
         TimeMirror([this]() { return mWater->DrawDrops(); });
+    }
+}
+
+bool GfxRenderingAPIDX11::SupportsGrass() {
+    return mFeatureLevel >= D3D_FEATURE_LEVEL_11_0;
+}
+
+void GfxRenderingAPIDX11::KeepGround(const GroundMesh& mesh) {
+    if (mGrass == nullptr) {
+        mGrass = std::make_unique<GrassD3D11>(*this);
+    }
+    mGrass->KeepGround(mesh);
+}
+
+void GfxRenderingAPIDX11::DrawGrass(const GrassDraw& draw) {
+    if (mGrass == nullptr || mRasterizerState == nullptr) {
+        return; // nothing was drawn
+    }
+    auto& timer = mGpuTimer.frames[mGpuTimer.current];
+    const bool timed = mGpuTimer.running && !timer.grass;
+    if (timed) {
+        mContext->End(timer.grass_start.Get());
+    }
+    if (!mGrass->Draw(draw)) {
+        return;
+    }
+    ForgetDrawState();
+    if (timed) {
+        mContext->End(timer.grass_end.Get());
+        timer.grass = true;
     }
 }
 

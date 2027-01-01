@@ -5099,10 +5099,11 @@ static bool CoversWater() {
 void Interpreter::StartIceMirror() {
     Flush();
     mMirror.on = mMirror.ice = mMirror.scene = false;
+    mGroundLight.known = false;
     sWaterMirror.reset();
     float inverse[4][4];
-    if ((!sIceMirror.has_value() && sWater.areas.empty()) || mFbActive || !InvertMatrix(mRsp->P_matrix, inverse) ||
-        inverse[2][3] == 0.0f) {
+    if ((!sIceMirror.has_value() && sWater.areas.empty() && !gGrass.Grows()) || mFbActive ||
+        !InvertMatrix(mRsp->P_matrix, inverse) || inverse[2][3] == 0.0f) {
         return;
     }
     // The game keeps the view in the projection matrix. The camera is the one point with x, y and w = 0.
@@ -5902,6 +5903,19 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         mRapi->PrepareStaticMeshShaders(shadows);
         run.prepared = true;
     }
+    const bool grows = in_scene && gGrass.Grows() && mRapi->SupportsGrass();
+    if (grows && !visible && run.groundKept != gGrass.floorVersion && gFirstTimeWorks.Ms() < PREPARE_MS) {
+        // The grass on it should be there when the camera turns.
+        if (!mTriState.valid) {
+            PrepareTriState(false);
+        }
+        if (CanBeGround(run)) {
+            StaticMeshConstants constants{};
+            FillStaticConstants(constants);
+            KeepGround(run, constants);
+        }
+        run.groundKept = gGrass.floorVersion;
+    }
     if ((visible || in_mirror) && (cull == 0 || cull != get_attr(CULL_BOTH))) {
         run.prepared = true;
         // Selects shader, textures, samplers, depth and blend state as for any triangle.
@@ -5944,6 +5958,9 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
             }
             mRapi->DrawStaticMesh(run.mesh, constants, CullMode());
         }
+        if (grows && visible && CanBeGround(run)) {
+            KeepGround(run, constants);
+        }
         if (visible && in_scene && !run.water.empty() && CoversWater()) {
             DrawWaterOfRun(run);
         }
@@ -5960,6 +5977,72 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     }
     *cmd = const_cast<F3DGfx*>(run.end);
     return true;
+}
+
+// ---- Grass ---------------------------------------------------------------------------------------------------------
+
+// Whether the current state draws something that can be a part of the ground or be painted on it
+bool Interpreter::CanBeGround(const StaticRun& run) const {
+    const bool water = run.onlyWater || (mTriState.water == WaterKind::Moving && !run.water.empty());
+    return !water && !mTriState.per_triangle_input && (mRenderingState.depth_test_and_mask & 1) != 0 &&
+           !AddsToPicture(mRdp->other_mode_l);
+}
+
+void Interpreter::KeepGround(StaticRun& run, const StaticMeshConstants& constants) {
+    run.groundKept = gGrass.floorVersion;
+    GroundMesh ground;
+    ground.mesh = run.mesh;
+    ground.constants = constants;
+    FillWorldMatrix(run, ground.constants.world, ground.lo, ground.hi);
+    constexpr float AROUND = 50.0f;
+    if (ground.hi[1] < gGrass.lowest - AROUND || ground.lo[1] > gGrass.highest + AROUND) {
+        return;
+    }
+    ground.layer = mTriState.use_alpha || (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
+    mRapi->KeepGround(ground);
+
+    // The light is the same everywhere outside. Shadows only fall on what the sun shines on.
+    const bool better = constants.ambient[3] > 0.5f &&
+                        (!mGroundLight.known || mGroundLight.constants.ambient[3] < 0.5f ||
+                         (constants.sunShadows[1] > 0.0f && mGroundLight.constants.sunShadows[1] == 0.0f));
+    if (!ground.layer && (better || !mGroundLight.known)) {
+        mGroundLight.known = true;
+        mGroundLight.constants = constants;
+        const bool fog = mTriState.use_fog && !mTriState.use_blend_color && (mRsp->geometry_mode & G_FOG) != 0;
+        mGroundLight.constants.fogParams[3] = fog ? 1.0f : 0.0f;
+    }
+}
+
+void Interpreter::DrawGrass() {
+    if (!gGrass.Grows() || !mMirror.scene || mFbActive || !mGroundLight.known || !mRapi->SupportsGrass()) {
+        return;
+    }
+    GrassDraw draw;
+    draw.ground = mGroundLight.constants;
+    std::copy_n(mMirror.eye, 3, draw.eye);
+    // As in FillStaticConstants, but for places in the world
+    const GfxClipParameters clip = mRapi->GetClipParameters();
+    const float aspect = AdjXForAspectRatio(1.0f);
+    for (int i = 0; i < 4; i++) {
+        const float* row = mMirror.viewProjection[i];
+        draw.ground.clip[0][i] = row[0] * aspect;
+        draw.ground.clip[1][i] = clip.invertY ? -row[1] : row[1];
+        draw.ground.clip[2][i] = clip.z_is_from_0_to_1 ? (row[2] + row[3]) / 2.0f : row[2];
+        draw.ground.clip[3][i] = row[3];
+        draw.ground.fogZ[i] = row[2];
+    }
+    draw.ground.sunShadows[2] = draw.ground.sunShadows[3] = 0.0f;
+    if (mPointLights == PointLights::On) {
+        const float reach = GRASS_USUAL * gGrass.look.distance;
+        const float lo[3] = { draw.eye[0] - reach, gGrass.lowest, draw.eye[2] - reach };
+        const float hi[3] = { draw.eye[0] + reach, gGrass.highest, draw.eye[2] + reach };
+        const uint32_t lights = PointLightsReaching(lo, hi, true);
+        draw.ground.sunShadows[2] = (float)(lights & 0xFFFF);
+        draw.ground.sunShadows[3] = (float)(lights >> 16);
+    }
+    Flush();
+    ApplyViewportAndScissor();
+    mRapi->DrawGrass(draw);
 }
 
 // A display list may load vertices, change the state and then draw triangles with them. If a static run skipped the
@@ -6482,6 +6565,8 @@ bool gfx_ice_mirror_handler_custom(F3DGfx** cmd0) {
         mInstance.lock()->LayWater();
     } else if ((*cmd0)->words.w1 == ICE_MIRROR_DROPS) {
         mInstance.lock()->DrawWaterDrops();
+    } else if ((*cmd0)->words.w1 == ICE_MIRROR_GRASS) {
+        mInstance.lock()->DrawGrass();
     } else {
         mInstance.lock()->LayIceMirror();
     }
@@ -8114,6 +8199,15 @@ extern "C" int gfx_get_water_mirror(float* height) {
     }
     *height = *Fast::sWaterMirror;
     return 1;
+}
+
+// See grass.h
+extern "C" float gfx_get_grass_time() {
+    Fast::GpuTimes times;
+    if (const auto instance = Fast::mInstance.lock(); instance != nullptr && instance->mRapi != nullptr) {
+        instance->mRapi->GetGpuTimes(times);
+    }
+    return times.grass;
 }
 
 // See floor_fog.h

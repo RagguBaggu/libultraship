@@ -94,6 +94,7 @@ LUS makes use of the following third party libraries and resources:
 - [libzip](https://github.com/nih-at/libzip/blob/main/LICENSE) (BSD-3-Clause) create and read `.zip` compatible archives.
   - [zlib](https://github.com/madler/zlib/blob/develop/LICENSE) (zlib) compression.
 - [StrHash64](https://github.com/Kenix3/libultraship/blob/main/src/ship/utils/StrHash64.cpp) (MIT, zlib, BSD-3-Clause) provide crc64 implementation.
+- [PCG3D](https://github.com/markjarzynski/PCG3D/blob/master/LICENSE) (MIT) random numbers for the grass shader.
 - [nlohmann-json](https://github.com/nlohmann/json/blob/develop/LICENSE.MIT) (MIT) json parsing and saving.
 - [spdlog](https://github.com/gabime/spdlog/blob/v1.x/LICENSE) (MIT) logging.
   - [{fmt}](https://github.com/fmtlib/fmt/blob/master/LICENSE) (MIT) text formatting (bundled).

@@ -17,6 +17,7 @@
 #include "gfx_rendering_api.h"
 #include "../BackgroundWorkers.h"
 #include "gfx_direct3d11_floor_fog.h"
+#include "gfx_direct3d11_grass.h"
 #include "gfx_direct3d11_ice_mirror.h"
 #include "gfx_direct3d11_water.h"
 #include "d3d11.h"
@@ -103,8 +104,9 @@ struct ShaderProgramD3D11 {
     // sun, +POINTS with point lights. +TRIANGLES is for DrawShadowedTriangles. +MIRROR has only a vertex shader, for
     // the mirror image on a floor, together with the pixel shader of the same kind without it. TRIANGLES + MIRROR
     // belongs to the shaders of DrawTriangles. +WATER has only a pixel shader, for the same kind of static mesh or
-    // triangles without it, see VaryNextDraw.
-    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, MIRROR = 8, WATER = 16, NUM_EXTRA_SHADERS = 20 };
+    // triangles without it, see VaryNextDraw. GROUND draws a static mesh from above, see GrassD3D11, and goes with no
+    // other.
+    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, MIRROR = 8, WATER = 16, GROUND = 20, NUM_EXTRA_SHADERS = 21 };
     std::shared_ptr<ExtraShadersD3D11> extra_shaders[NUM_EXTRA_SHADERS];
     Microsoft::WRL::ComPtr<ID3D11InputLayout> static_input_layout;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> triangle_input_layouts[4]; // by SUN and POINTS
@@ -183,6 +185,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void VaryNextDraw(const WaterTextures& textures) override;
     void DrawOpaqueWater() override;
     void DrawWaterDrops() override;
+    bool SupportsGrass() override;
+    void KeepGround(const GroundMesh& mesh) override;
+    void DrawGrass(const GrassDraw& draw) override;
     void GetGpuTimes(GpuTimes& times) override;
     void DrawShadowMaps(const ShadowConstants& constants,
                         const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
@@ -225,6 +230,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     friend class IceMirrorD3D11;
     friend class WaterD3D11;
     friend class WavesD3D11;
+    friend class GrassD3D11;
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
     float DecalDepthBias() const;
@@ -236,6 +242,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     const ExtraShadersD3D11* GetExtraShaders(ShaderProgramD3D11* prg, int kind, When when);
     void CompileExtraShaders(ExtraShadersD3D11& shaders, int kind);
     const ExtraShadersD3D11* GetStaticShaders(ShaderProgramD3D11* prg, int kind);
+    ID3D11InputLayout* GetStaticInputLayout(ShaderProgramD3D11* prg, const ExtraShadersD3D11& shaders);
     const ExtraShadersD3D11* GetTriangleShaders(ShaderProgramD3D11* prg, bool sun, bool points,
                                                 ID3D11InputLayout** input_layout);
     Microsoft::WRL::ComPtr<ID3DBlob> CompileShader(const std::string& source, const char* entry, const char* target);
@@ -315,8 +322,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     struct {
         struct {
             Microsoft::WRL::ComPtr<ID3D11Query> clock, start, end, shadows_start, shadows_end, fog_start, fog_end,
-                mirror_start, mirror_end;
-            bool pending = false, shadows = false, fog = false, mirror = false;
+                mirror_start, mirror_end, grass_start, grass_end;
+            bool pending = false, shadows = false, fog = false, mirror = false, grass = false;
         } frames[4];
         int current = 0;
         bool running = false;
@@ -387,6 +394,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 
     std::unique_ptr<IceMirrorD3D11> mIceMirror; // the same
     std::unique_ptr<WaterD3D11> mWater;
+    std::unique_ptr<GrassD3D11> mGrass;
     struct {
         bool on = false; // the next draw is kept for the mirror image
         StaticMeshCull cull;
