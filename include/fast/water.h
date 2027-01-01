@@ -61,6 +61,7 @@ struct WaterCorner {
     float ripples[2][2]; // places in the two layers of ripples, which move as the two textures do
     float normal[3];
     float strength; // 0 to 1
+    float flow[2];  // where to and how fast the water carries its waves, along x and z in units of the world per second
 };
 
 // For a draw of water with look.varied

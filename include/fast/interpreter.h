@@ -701,6 +701,8 @@ class Interpreter {
     uint32_t mWaterPicture = 0;        // counts them
     WaterTextures mBufWaterTextures{}; // of the triangles in mBufVbo
     WaterTextures FollowWaterTextures();
+    void GetTextureSpeed(int t, float (&speed)[2]) const;
+    void GetFlow(const float (&at)[3][3], const float (&uv)[2][3][2], float (&flow)[2]) const;
     WaterKind GetWaterKind() const;
     uint64_t WaterMaterialId() const;
     bool UsesVertexAlpha() const;

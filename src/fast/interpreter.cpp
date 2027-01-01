@@ -5300,8 +5300,47 @@ static void AddRepeat(const float (&at)[3][3], const float (&uv)[3][2], double s
 }
 
 constexpr double WATER_TICKS_PER_SECOND = 20.0;
+constexpr float WATER_STILL = 30.0f, WATER_FLOWS = 45.0f; // units of the world per second
 constexpr float WATER_SAME_SPEED = 0.0002f; // More than what is lost by rounding, less than the slowest scrolling.
 constexpr size_t WATER_MOVEMENTS = 32;
+
+// How fast a texture of the current state moves, in repeats per game tick
+void Interpreter::GetTextureSpeed(int t, float (&speed)[2]) const {
+    const auto& tile = mRdp->texture_tile[mTriState.effective_tile[t]];
+    speed[0] = -tile.steps / 4.0f / mTriState.tex_width[t];
+    speed[1] = -tile.stept / 4.0f / mTriState.tex_height[t];
+}
+
+// Which way the water of a triangle flows, so that its waves can go with it: as its textures move. Both are the same on
+// a river, and near to the current that pushes Link. The textures of lakes and ponds move as well, but slower than any
+// river, so those stay where they are. uv: of the corners, in repeats
+void Interpreter::GetFlow(const float (&at)[3][3], const float (&uv)[2][3][2], float (&flow)[2]) const {
+    double sum[2]{};
+    int layers = 0;
+    for (int t = 0; t < 2; t++) {
+        if (!mTriState.usedTextures[t]) {
+            continue;
+        }
+        layers++;
+        float speed[2];
+        GetTextureSpeed(t, speed);
+        const double s1 = uv[t][1][0] - uv[t][0][0], t1 = uv[t][1][1] - uv[t][0][1];
+        const double s2 = uv[t][2][0] - uv[t][0][0], t2 = uv[t][2][1] - uv[t][0][1];
+        const double area = s1 * t2 - s2 * t1;
+        if (std::fabs(area) < 1e-9) {
+            continue;
+        }
+        for (int i = 0; i < 2; i++) {
+            const double a = at[1][i * 2] - at[0][i * 2], b = at[2][i * 2] - at[0][i * 2];
+            sum[i] -= ((a * t2 - b * t1) * speed[0] + (b * s1 - a * s2) * speed[1]) / area * WATER_TICKS_PER_SECOND;
+        }
+    }
+    const double fast = layers > 0 ? std::hypot(sum[0], sum[1]) / layers : 0.0;
+    const double share = std::clamp((fast - WATER_STILL) / (WATER_FLOWS - WATER_STILL), 0.0, 1.0);
+    for (int i = 0; i < 2; i++) {
+        flow[i] = share > 0.0 ? (float)(sum[i] / layers * share) : 0.0f;
+    }
+}
 
 // How the textures of the current state have moved, if they are known as those of water, see WaterTextures. The state
 // only says where they are now, up to whole repeats. How fast they move is known, too, so the rest follows from where
@@ -5322,9 +5361,7 @@ WaterTextures Interpreter::FollowWaterTextures() {
             FillTextureCoordinates(t, uv, clamp);
             now[t][0] = uv[2];
             now[t][1] = uv[3];
-            const auto& tile = mRdp->texture_tile[mTriState.effective_tile[t]];
-            speed[t][0] = -tile.steps / 4.0f / mTriState.tex_width[t];
-            speed[t][1] = -tile.stept / 4.0f / mTriState.tex_height[t];
+            GetTextureSpeed(t, speed[t]);
         }
     }
     const double tick = sWater.look.seconds * WATER_TICKS_PER_SECOND;
@@ -5438,14 +5475,20 @@ void Interpreter::FindWater(StaticRun& run, F3DGfx* cmd) {
         if (!level && kind != WaterKind::Moving) {
             continue;
         }
+        float place[2][3][2], flow[2]{};
+        for (int t = 0; t < 2; t++) {
+            for (int j = 0; j < 3; j++) {
+                place[t][j][0] = v[j]->uv[0] * uv[t][0];
+                place[t][j][1] = v[j]->uv[1] * uv[t][1];
+            }
+        }
         if (level) {
             measured += size;
-            for (int t = 0; t < 2; t++) {
-                const float place[3][2] = { { v[0]->uv[0] * uv[t][0], v[0]->uv[1] * uv[t][1] },
-                                            { v[1]->uv[0] * uv[t][0], v[1]->uv[1] * uv[t][1] },
-                                            { v[2]->uv[0] * uv[t][0], v[2]->uv[1] * uv[t][1] } };
-                AddRepeat(at, place, size, repeat[t]);
-            }
+            AddRepeat(at, place[0], size, repeat[0]);
+            AddRepeat(at, place[1], size, repeat[1]);
+        }
+        if (kind == WaterKind::Moving) {
+            GetFlow(at, place, flow);
         }
         std::vector<WaterCorner>& to = level ? run.water : slopes;
         for (int j = 0; j < 3; j++) {
@@ -5462,6 +5505,7 @@ void Interpreter::FindWater(StaticRun& run, F3DGfx* cmd) {
                                                    : normal[k] / size;
             }
             corner.strength = SlopeStrength(corner.normal[1]) * (soft ? v[j]->color[3] / 255.0f : 1.0f);
+            std::copy_n(flow, 2, corner.flow);
         }
         water += size;
     }
@@ -5576,14 +5620,18 @@ bool Interpreter::KeepWaterTriangle(const LoadedVertex* const v[3], bool visible
             FillTextureCoordinates(t, uv[t], clamp);
         }
     }
+    float place[2][3][2];
+    for (int t = 0; t < 2; t++) {
+        for (int i = 0; i < 3; i++) {
+            place[t][i][0] = v[i]->u * uv[t][0];
+            place[t][i][1] = v[i]->v * uv[t][1];
+        }
+    }
     if (known == mWaterMaterials.end()) {
         known = mWaterMaterials.try_emplace(material).first;
         for (int t = 0; t < 2; t++) {
-            const float place[3][2] = { { v[0]->u * uv[t][0], v[0]->v * uv[t][1] },
-                                        { v[1]->u * uv[t][0], v[1]->v * uv[t][1] },
-                                        { v[2]->u * uv[t][0], v[2]->v * uv[t][1] } };
             double repeat[2]{};
-            AddRepeat(at, place, 1.0, repeat);
+            AddRepeat(at, place[t], 1.0, repeat);
             known->second.repeat[t][0] = (float)repeat[0];
             known->second.repeat[t][1] = (float)repeat[1];
         }
@@ -5600,8 +5648,11 @@ bool Interpreter::KeepWaterTriangle(const LoadedVertex* const v[3], bool visible
         FillWaterDraw(mWater.draw);
     }
     const bool soft = UsesVertexAlpha();
+    float flow[2];
+    GetFlow(at, place, flow);
     for (int i = 0; i < 3; i++) {
         WaterCorner& corner = mWater.corners.emplace_back();
+        std::copy_n(flow, 2, corner.flow);
         std::copy_n(at[i], 3, corner.world);
         for (int j = 0; j < 3; j++) {
             corner.normal[j] = level ? (j == 1 ? 1.0f : 0.0f) : normal[j] / size;

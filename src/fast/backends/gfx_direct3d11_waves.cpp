@@ -32,6 +32,8 @@ constexpr float BODY_WAVE = 0.38f;   // how high the water rises where a body wa
 constexpr float LEAST_MOVE = 0.02f;  // Bodies that move less than this in a step make no waves.
 constexpr float BANKS_AHEAD = 64.0f; // The banks are drawn again when Link has come this far.
 constexpr UINT MOST_DROPS = 1000;
+constexpr UINT FLOW_MAP = 128; // texels across. Between them it changes smoothly.
+constexpr UINT FLOW_CORNERS = 9000;
 constexpr float SMALLEST_DENT = TEXEL * 1.7f;
 } // namespace
 
@@ -63,9 +65,9 @@ WavesD3D11::WavesD3D11(GfxRenderingAPIDX11& api) : mApi(api), mValues(std::make_
 
 WavesD3D11::~WavesD3D11() = default;
 
-WavesD3D11::Target WavesD3D11::MakeTarget(DXGI_FORMAT format, bool mips) {
+WavesD3D11::Target WavesD3D11::MakeTarget(DXGI_FORMAT format, UINT size, bool mips) {
     D3D11_TEXTURE2D_DESC desc = {};
-    desc.Width = desc.Height = WAVE_MAP;
+    desc.Width = desc.Height = size;
     desc.MipLevels = mips ? 6 : 1; // The waves on the smallest one are still 100 units apart.
     desc.ArraySize = 1;
     desc.Format = format;
@@ -94,6 +96,7 @@ void WavesD3D11::MakeStates() {
     ID3D11Device* device = mApi.mDevice.Get();
     mConstants = MakeBuffer(sizeof(Constants), D3D11_BIND_CONSTANT_BUFFER);
     mBankBuffer = MakeBuffer(WAVE_BANKS * sizeof(WaveBank), D3D11_BIND_VERTEX_BUFFER);
+    mFlowBuffer = MakeBuffer(FLOW_CORNERS * sizeof(FlowCorner), D3D11_BIND_VERTEX_BUFFER);
     mDropBuffer = MakeBuffer(MOST_DROPS * sizeof(DropCorner), D3D11_BIND_VERTEX_BUFFER);
 
     const auto blend = [device](D3D11_BLEND from, D3D11_BLEND to, D3D11_BLEND_OP how, ComPtr<ID3D11BlendState>& state) {
@@ -124,6 +127,13 @@ void WavesD3D11::MakeStates() {
     depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     depth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
     ThrowIfFailed(device->CreateDepthStencilState(&depth, mDepth.GetAddressOf()));
+    D3D11_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    ThrowIfFailed(device->CreateSamplerState(&sampler, mFlowSampler.GetAddressOf()));
 }
 
 void WavesD3D11::CompileShaders() {
@@ -159,6 +169,13 @@ void WavesD3D11::CompileShaders() {
                 vertex("VSWhole", mWhole);
                 vertex("VSSource", mSourceCorners);
                 const ComPtr<ID3DBlob> bank = vertex("VSBank", mBankCorners), drop = vertex("VSDrop", mDropCorners);
+                const ComPtr<ID3DBlob> flow = vertex("VSFlow", mFlowPlaces);
+                const D3D11_INPUT_ELEMENT_DESC flow_inputs[] = {
+                    { "PLACE", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(FlowCorner, place) },
+                    { "FLOW", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(FlowCorner, flow) },
+                };
+                ThrowIfFailed(device->CreateInputLayout(flow_inputs, ARRAYSIZE(flow_inputs), flow->GetBufferPointer(),
+                                                        flow->GetBufferSize(), mFlowInput.GetAddressOf()));
                 const D3D11_INPUT_ELEMENT_DESC bank_inputs[] = {
                     input("ENDS", DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(WaveBank, from), 4),
                     input("STEEP", DXGI_FORMAT_R32_FLOAT, offsetof(WaveBank, steep), 4),
@@ -173,6 +190,8 @@ void WavesD3D11::CompileShaders() {
                 ThrowIfFailed(device->CreateInputLayout(drop_inputs, ARRAYSIZE(drop_inputs), drop->GetBufferPointer(),
                                                         drop->GetBufferSize(), mDropInput.GetAddressOf()));
                 pixel("PSBank", mBank);
+                pixel("PSFlow", mFlowShader);
+                pixel("PSCarry", mCarry);
                 pixel("PSStep", mStep);
                 pixel("PSSource", mSource);
                 pixel("PSSlopes", mMakeSlopes);
@@ -205,11 +224,10 @@ void WavesD3D11::Upload(const std::vector<Source>& sources) {
     mApi.UploadBuffer(mConstants.Get(), mValues.get(), sizeof(Constants));
 }
 
-void WavesD3D11::DrawWhole(ID3D11PixelShader* shader, const Target& target) {
+void WavesD3D11::DrawWhole(ID3D11PixelShader* shader, const Target& from, const Target& target) {
     ID3D11DeviceContext* context = mApi.mContext.Get();
-    const Target& now = mWaves[mNow];
     const Target& before = mWaves[1 - mNow];
-    ID3D11ShaderResourceView* const maps[3] = { now.view.Get(),
+    ID3D11ShaderResourceView* const maps[3] = { from.view.Get(),
                                                 target.view.Get() == before.view.Get() ? nullptr : before.view.Get(),
                                                 mBanks.view.Get() };
     ID3D11ShaderResourceView* const none[3] = {};
@@ -267,6 +285,54 @@ void WavesD3D11::DrawBanks() {
     context->DrawInstanced(6, count * 4, 0, 0);
 }
 
+// The water of the last picture, as far as it is on the map and flows
+void WavesD3D11::DrawFlow() {
+    const UINT count = (UINT)std::min(mFlowCorners.size(), (size_t)FLOW_CORNERS);
+    mFlows = count > 0;
+    if (!mFlows) {
+        return;
+    }
+    ID3D11DeviceContext* context = mApi.mContext.Get();
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    ThrowIfFailed(context->Map(mFlowBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+    memcpy(mapped.pData, mFlowCorners.data(), count * sizeof(FlowCorner));
+    context->Unmap(mFlowBuffer.Get(), 0);
+    Upload({}); // where the middle is
+    const D3D11_VIEWPORT small_ = { 0.0f, 0.0f, (float)FLOW_MAP, (float)FLOW_MAP, 0.0f, 1.0f };
+    const D3D11_VIEWPORT whole = { 0.0f, 0.0f, (float)WAVE_MAP, (float)WAVE_MAP, 0.0f, 1.0f };
+    const float none[4] = {};
+    const UINT stride = sizeof(FlowCorner), offset = 0;
+    context->ClearRenderTargetView(mFlow.target.Get(), none);
+    context->OMSetRenderTargets(1, mFlow.target.GetAddressOf(), nullptr);
+    context->OMSetBlendState(mAdd.Get(), nullptr, 0xFFFFFFFF);
+    context->RSSetViewports(1, &small_);
+    context->IASetInputLayout(mFlowInput.Get());
+    context->IASetVertexBuffers(0, 1, mFlowBuffer.GetAddressOf(), &stride, &offset);
+    context->VSSetShader(mFlowPlaces.Get(), nullptr, 0);
+    context->PSSetShader(mFlowShader.Get(), nullptr, 0);
+    context->Draw(count, 0);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    context->RSSetViewports(1, &whole);
+}
+
+void WavesD3D11::AddWater(const WaterCorner* corners, size_t count) {
+    const float reach = WAVE_REACH / 2.0f;
+    for (size_t i = 0; i + 2 < count; i += 3) {
+        const WaterCorner* const c = corners + i;
+        if (c->flow[0] == 0.0f && c->flow[1] == 0.0f) { // the same for all three
+            continue;
+        }
+        bool near_ = true;
+        for (int j = 0; j < 3; j += 2) {
+            const auto [least, most] = std::minmax({ c[0].world[j], c[1].world[j], c[2].world[j] });
+            near_ &= least < mHere[j / 2] + reach && most > mHere[j / 2] - reach;
+        }
+        for (int j = 0; j < 3 && near_; j++) {
+            mFlowCorners.push_back({ { c[j].world[0], c[j].world[2] }, { c->flow[0], c->flow[1] } });
+        }
+    }
+}
+
 // Everything that disturbs the water between two times. share and before: how far the picture's time has come at the
 // end and at the start of this step, 0 to 1 since the last picture.
 void WavesD3D11::FindSources(double from, double to, float share, float before, std::vector<Source>& sources) {
@@ -292,7 +358,8 @@ void WavesD3D11::FindSources(double from, double to, float share, float before, 
         };
         const Place a = at(before), b = at(share);
         const float height = BODY_WAVE * body.radius;
-        if (std::hypot(b.x - a.x, b.z - a.z) + std::fabs(b.deep - a.deep) * body.radius >= LEAST_MOVE) {
+        // Who stands still in flowing water moves through it, too.
+        if (mFlows || std::hypot(b.x - a.x, b.z - a.z) + std::fabs(b.deep - a.deep) * body.radius >= LEAST_MOVE) {
             add({ a.x, a.z, b.x, b.z },
                 { std::max(body.radius, SMALLEST_DENT), -height * a.deep, -height * b.deep, 0 });
         }
@@ -322,7 +389,10 @@ void WavesD3D11::Step(const std::vector<Source>& sources) {
     }
     DrawBanks();
     Upload(sources);
-    DrawWhole(mStep.Get(), mWaves[1 - mNow]);
+    if (mFlows) {
+        DrawWhole(mCarry.Get(), mWaves[mNow], mCarried);
+    }
+    DrawWhole(mStep.Get(), mFlows ? mCarried : mWaves[mNow], mWaves[1 - mNow]);
     mNow = 1 - mNow;
     if (!sources.empty()) {
         mCalmFrom = (double)mSteps / STEPS_PER_SECOND + CALM_AFTER;
@@ -355,10 +425,12 @@ bool WavesD3D11::Update() {
         return false;
     }
     if (mWaves[0].view == nullptr) {
-        mWaves[0] = MakeTarget(mFormat, false);
-        mWaves[1] = MakeTarget(mFormat, false);
-        mBanks = MakeTarget(DXGI_FORMAT_R8_UNORM, false);
-        mSlopes = MakeTarget(DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+        mWaves[0] = MakeTarget(mFormat, WAVE_MAP, false);
+        mWaves[1] = MakeTarget(mFormat, WAVE_MAP, false);
+        mCarried = MakeTarget(mFormat, WAVE_MAP, false);
+        mBanks = MakeTarget(DXGI_FORMAT_R8_UNORM, WAVE_MAP, false);
+        mSlopes = MakeTarget(DXGI_FORMAT_R16G16B16A16_FLOAT, WAVE_MAP, true);
+        mFlow = MakeTarget(DXGI_FORMAT_R16G16B16A16_FLOAT, FLOW_MAP, false);
     }
 
     Constants& values = *mValues;
@@ -383,14 +455,30 @@ bool WavesD3D11::Update() {
 
     const int steps = (int)std::min<int64_t>(steps_now - mSteps, MOST_STEPS);
     mSteps = steps_now - steps;
+    mFlows = false;
+    if (steps > 0 && (!mCalm || !gWaterWaves.bodies.empty() || !gWaterWaves.hits.empty())) {
+        DrawFlow();
+        ID3D11ShaderResourceView* const flow = mFlows ? mFlow.view.Get() : nullptr;
+        context->VSSetShaderResources(3, 1, &flow);
+        context->PSSetShaderResources(3, 1, &flow);
+        context->VSSetSamplers(0, 1, mFlowSampler.GetAddressOf());
+        context->PSSetSamplers(0, 1, mFlowSampler.GetAddressOf());
+    }
     std::vector<Source> sources;
     for (int i = 0; i < steps; i++) {
         const double from = (double)mSteps / STEPS_PER_SECOND;
         mSteps++;
+        values.light[3] = (float)std::fmod((double)mSteps / STEPS_PER_SECOND, 1000.0);
         FindSources(from, (double)mSteps / STEPS_PER_SECOND, (float)(i + 1) / (float)steps, (float)i / (float)steps,
                     sources);
         Step(sources);
     }
+    if (mFlows) {
+        ID3D11ShaderResourceView* const none = nullptr;
+        context->VSSetShaderResources(3, 1, &none);
+        context->PSSetShaderResources(3, 1, &none);
+    }
+    mFlowCorners.clear(); // This picture brings its own.
     if (steps > 0 || afresh) {
         mPlaces.clear();
         for (const WaveBody& body : gWaterWaves.bodies) {
@@ -400,7 +488,7 @@ bool WavesD3D11::Update() {
     mCalm = mCalm || seconds > mCalmFrom;
     if (!mCalm) {
         Upload({});
-        DrawWhole(mMakeSlopes.Get(), mSlopes);
+        DrawWhole(mMakeSlopes.Get(), mWaves[mNow], mSlopes);
         context->OMSetRenderTargets(0, nullptr, nullptr);
         context->GenerateMips(mSlopes.view.Get());
     }

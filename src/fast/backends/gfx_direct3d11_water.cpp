@@ -261,6 +261,7 @@ bool WaterD3D11::DrawOpaque() {
 void WaterD3D11::DrawNow(const WaterDraw& draw) {
     // Before anything of this is set
     mWaves.Update();
+    mWaves.AddWater(draw.corners, draw.count);
     ID3D11ShaderResourceView* const waves = mWaves.Map();
 
     // What belongs to the same height is counted together.

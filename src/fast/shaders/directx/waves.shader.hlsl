@@ -2,7 +2,9 @@
 // moved: a place in the world always has the same texel. The passes in order:
 //
 //   PSBank      where no water is: walls send the waves back, on beaches they run out
-//   PSStep      one step of the waves
+//   PSFlow      which way the water flows
+//   PSCarry     in each step, first the water takes its waves with it,
+//   PSStep      then they spread
 //   PSSource    what moved through the water or fell into it since the last step
 //   PSSlopes    how steep the water is, for shaders/directx/water.shader.hlsl and default.shader.hlsl
 //   PSDrop      the drops of splashes, in the picture itself
@@ -14,7 +16,7 @@ cbuffer WavesCB : register(b0) {
                   // much of the movement is left after it; how much neighbours carry each other along
     float4 to_picture[4];
     float4 eye;   // w = height of the view in pixels
-    float4 light;
+    float4 light; // w = seconds at the end of the step
     float4 source[SOURCES * 2]; // x and z before, x and z now; radius, how high the water was there, and is, dent or body
 }
 
@@ -71,6 +73,34 @@ float4 PSBank(Bank bank) : SV_TARGET {
     return bank.free;
 }
 
+// ---- The flow ------------------------------------------------------------------------------------------------------
+
+// This map doesn't repeat. Link is in its middle, too.
+struct Flow {
+    float4 position : SV_POSITION;
+    nointerpolation float2 flow : FLOW;
+};
+
+Flow VSFlow(float2 place : PLACE, float2 flow : FLOW) {
+    Flow f;
+    float2 at = (place - here.xy) / (REACH * 0.5);
+    f.position = float4(at.x, -at.y, 0.0, 1.0);
+    f.flow = flow;
+    return f;
+}
+
+float4 PSFlow(Flow f) : SV_TARGET { // They are added up. z = how many it were
+    return float4(f.flow, 1.0, 0.0);
+}
+
+Texture2D<float4> flows : register(t3);
+SamplerState smooth : register(s0);
+
+float2 FlowAt(float2 world) { // units per second. Without such a map: 0
+    float4 sum = flows.SampleLevel(smooth, (world - here.xy) / REACH + 0.5, 0.0);
+    return sum.z > 0.001 ? sum.xy / sum.z : 0.0;
+}
+
 // ---- The waves -----------------------------------------------------------------------------------------------------
 
 Texture2D<float2> waves : register(t0);  // height, and how fast it rises
@@ -79,6 +109,26 @@ Texture2D<float> banks : register(t2);   // 0 = no water, 1 = water, between: wa
 
 int3 Wrap(int2 texel) {
     return int3(texel & (int(MAP) - 1), 0);
+}
+
+// Between the texels, on a smooth curve through four of them each way. With straight lines the waves would wear off.
+float4 PSCarry(float4 position : SV_POSITION) : SV_TARGET {
+    float2 flow = FlowAt(PlaceInWorld(position.xy));
+    [branch] if (dot(flow, flow) == 0.0) {
+        return float4(waves.Load(int3(position.xy, 0)), 0.0, 0.0);
+    }
+    float2 from = position.xy - 0.5 - flow * speed.y / TEXEL;
+    int2 first = int2(floor(from));
+    float2 t = from - floor(from);
+    float2 share[4] = { ((2.0 - t) * t - 1.0) * t * 0.5, ((3.0 * t - 5.0) * t * t + 2.0) * 0.5,
+                        ((4.0 - 3.0 * t) * t + 1.0) * t * 0.5, (t - 1.0) * t * t * 0.5 };
+    float2 sum = 0.0;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            sum += waves.Load(Wrap(first + int2(x, y) - 1)) * share[x].x * share[y].y;
+        }
+    }
+    return float4(sum, 0.0, 0.0);
 }
 
 float2 Difference(int2 there, float2 own) {
@@ -106,14 +156,26 @@ float4 PSStep(float4 position : SV_POSITION) : SV_TARGET {
 struct Source {
     float4 position : SV_POSITION;
     float2 world : PLACE;
+    nointerpolation float4 way : WAY;
+    nointerpolation float2 height : HEIGHT; // before and now
     nointerpolation uint number : NUMBER;
 };
+
+// A current is never quite even, so neither is the wake of who stands in it.
+float Restless(float seconds, uint number) {
+    return 0.1 * sin(seconds * 9.1 + number * 2.4) + 0.07 * sin(seconds * 14.7 + number * 1.3);
+}
 
 Source VSSource(uint id : SV_VERTEXID, uint instance : SV_INSTANCEID) {
     Source s;
     s.number = instance / 4;
-    float4 way = source[s.number * 2];
-    float wide = source[s.number * 2 + 1].x * 2.6;
+    float4 way = source[s.number * 2], what = source[s.number * 2 + 1];
+    float2 flow = what.w > 0.5 ? 0.0 : FlowAt(way.xy);
+    float fast = min(length(flow) / 100.0, 1.0);
+    way.xy += flow * speed.y; // The water has taken along what the body did to it.
+    s.way = way;
+    s.height = what.yz * (1.0 + fast * float2(Restless(light.w - speed.y, s.number), Restless(light.w, s.number)));
+    float wide = what.x * 2.6;
     float2 corner = Corner(id);
     s.world = (corner > 0.0 ? max(way.xy, way.zw) : min(way.xy, way.zw)) + corner * wide;
     s.position = OnMap(s.world, (way.xy + way.zw) * 0.5, instance % 4);
@@ -121,13 +183,13 @@ Source VSSource(uint id : SV_VERTEXID, uint instance : SV_INSTANCEID) {
 }
 
 float4 PSSource(Source s) : SV_TARGET {
-    float4 way = source[s.number * 2], what = source[s.number * 2 + 1];
+    float4 way = s.way, what = source[s.number * 2 + 1];
     float2 a = (s.world - way.xy) / what.x, b = (s.world - way.zw) / what.x;
     float height;
     if (what.w > 0.5) { // As much water comes up around the dent as is missing in it.
-        height = what.z * (1.0 - dot(b, b)) * exp(-dot(b, b));
+        height = s.height.y * (1.0 - dot(b, b)) * exp(-dot(b, b));
     } else { // The water flows to where the body was, and makes room where it is.
-        height = what.z * exp(-dot(b, b) * 1.2) - what.y * exp(-dot(a, a) * 1.2);
+        height = s.height.y * exp(-dot(b, b) * 1.2) - s.height.x * exp(-dot(a, a) * 1.2);
     }
     return float4(height, 0.0, 0.0, 0.0);
 }

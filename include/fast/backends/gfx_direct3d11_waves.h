@@ -11,6 +11,7 @@
 #include <d3d11.h>
 
 #include "fast/ice_mirror.h"
+#include "fast/water.h"
 #include "fast/water_waves.h"
 
 namespace Fast {
@@ -25,6 +26,8 @@ class WavesD3D11 {
 
     // Moves the waves on to the time of this picture. The state of the device context is changed if this returns true.
     bool Update();
+    // Water that is in the picture. In the next one, its waves go where it flows.
+    void AddWater(const WaterCorner* corners, size_t count);
     // The slopes of the water, or nullptr while it is calm, see PSSlopes in shaders/directx/waves.shader.hlsl
     ID3D11ShaderResourceView* Map() const;
     bool IsReady() const;
@@ -42,16 +45,20 @@ class WavesD3D11 {
     struct Constants;
     struct Source;
     struct DropCorner;
+    struct FlowCorner {
+        float place[2], flow[2];
+    };
 
-    Target MakeTarget(DXGI_FORMAT format, bool mips);
+    Target MakeTarget(DXGI_FORMAT format, UINT size, bool mips);
     ComPtr<ID3D11Buffer> MakeBuffer(UINT size, UINT kind);
     void MakeStates();
     void CompileShaders();
     void DrawBanks();
+    void DrawFlow();
     void FindSources(double from, double to, float share, float before, std::vector<Source>& sources);
     void Step(const std::vector<Source>& sources);
     void Upload(const std::vector<Source>& sources);
-    void DrawWhole(ID3D11PixelShader* shader, const Target& target);
+    void DrawWhole(ID3D11PixelShader* shader, const Target& from, const Target& target);
     void Forget();
 
     GfxRenderingAPIDX11& mApi;
@@ -60,7 +67,10 @@ class WavesD3D11 {
 
     Target mWaves[2]; // the last step in [mNow], the one before in the other
     int mNow = 0;
-    Target mBanks, mSlopes;
+    Target mCarried; // the last step, moved to where the water has flowed since
+    Target mBanks, mSlopes, mFlow;
+    std::vector<FlowCorner> mFlowCorners; // of the triangles that flow
+    bool mFlows = false;                  // There are some near Link, and mFlow has them.
     uint32_t mBankVersion = 0;
     float mBanksHere[2]{};
     uint64_t mPicture = 0;
@@ -76,13 +86,14 @@ class WavesD3D11 {
     std::unordered_map<int32_t, Place> mPlaces; // of the bodies in the last picture
 
     std::atomic<int> mShaderState = 0; // 1 = ready, -1 = failed
-    ComPtr<ID3D11VertexShader> mWhole, mBankCorners, mSourceCorners, mDropCorners;
-    ComPtr<ID3D11PixelShader> mBank, mStep, mSource, mMakeSlopes, mDrop;
-    ComPtr<ID3D11InputLayout> mBankInput, mDropInput;
-    ComPtr<ID3D11Buffer> mConstants, mBankBuffer, mDropBuffer;
+    ComPtr<ID3D11VertexShader> mWhole, mBankCorners, mFlowPlaces, mSourceCorners, mDropCorners;
+    ComPtr<ID3D11PixelShader> mBank, mFlowShader, mCarry, mStep, mSource, mMakeSlopes, mDrop;
+    ComPtr<ID3D11InputLayout> mBankInput, mFlowInput, mDropInput;
+    ComPtr<ID3D11Buffer> mConstants, mBankBuffer, mFlowBuffer, mDropBuffer;
     ComPtr<ID3D11BlendState> mLeast, mAdd, mBlend;
     ComPtr<ID3D11RasterizerState> mRasterizer;
     ComPtr<ID3D11DepthStencilState> mNoDepth, mDepth;
+    ComPtr<ID3D11SamplerState> mFlowSampler;
 };
 
 } // namespace Fast

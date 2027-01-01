@@ -2,7 +2,8 @@
 
 // Waves on water: whatever moves through it or falls into it makes them. They spread, go through each other, come back
 // from the banks and bend the reflections and the textures of the water, see water.h. Splashes throw up drops that make
-// small waves of their own where they land. DirectX 11 only, elsewhere there are none.
+// small waves of their own where they land. Rivers take their waves with them, see WaterCorner::flow in water.h.
+// DirectX 11 only, elsewhere there are none.
 //
 //   gfx_set_water_waves(&waves);                       before every picture, or nullptr for none
 //   gfx_set_water_banks(banks, count);                 when the place or the height of its water has changed
