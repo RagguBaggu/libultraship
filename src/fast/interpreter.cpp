@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <atomic>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <mutex>
@@ -36,12 +37,16 @@
 #include <string>
 
 #include "fast/interpreter.h"
+#include "fast/BackgroundWorkers.h"
+#include "fast/resource/type/DisplayList.h"
 #include "fast/lus_gbi.h"
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
 
 #include "ship/window/gui/Gui.h"
 #include "ship/resource/ResourceManager.h"
+#include "ship/resource/archive/ArchiveManager.h"
+#include "ship/utils/StrHash64.h"
 #include "ship/utils/Utils.h"
 #include "ship/Context.h"
 #include "ship/config/ConsoleVariable.h"
@@ -117,6 +122,20 @@ static std::string GetPathWithoutFileName(char* filePath) {
     }
 
     return filePath;
+}
+
+// Asking for a file that is loaded already takes less than this.
+static constexpr float LOADED_ALREADY_MS = 0.05f;
+
+static std::shared_ptr<Ship::IResource> LoadForPicture(const char* path) {
+    const FirstTimeWorkTimer timer(gFirstTimeWorks.files, LOADED_ALREADY_MS);
+    return Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(path);
+}
+
+// By path or hash
+template <typename T> static void* PointerForPicture(T file) {
+    const FirstTimeWorkTimer timer(gFirstTimeWorks.files, LOADED_ALREADY_MS);
+    return Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(file);
 }
 
 constexpr size_t MAX_TRI_BUFFER = 256; // must match the backends' vertex buffers
@@ -487,14 +506,13 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
         return nullptr;
     }
     if (!mResolvedResourceCacheEnabled) {
-        return Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(path);
+        return LoadForPicture(path);
     }
     auto it = mResolvedResourceCache.find(path);
     if (it != mResolvedResourceCache.end()) {
         return it->second;
     }
-    const FirstTimeWorkTimer timer(gFirstTimeWorks.files);
-    auto res = Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(path);
+    auto res = LoadForPicture(path);
     // Only memoize a hit. The resource manager caches its own misses, so re-asking
     // for one is cheap, and CacheExternalResource can turn a path that missed into a
     // valid resource at runtime. A memoized null would outlive the resource itself.
@@ -502,6 +520,102 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
         mResolvedResourceCache[path] = res;
     }
     return res;
+}
+
+// The files that a room needs. Every file is loaded only once, and only as long as nobody asked for another room.
+struct Interpreter::LoadAheadPlan {
+    BackgroundWorkers* workers;
+    std::shared_ptr<Ship::ResourceManager> resources;
+    std::atomic<bool> dropped = false;
+    std::mutex mutex;
+    std::unordered_set<uint64_t> files; // by hash, the same as in the archives
+};
+
+void Interpreter::LoadAhead(const std::vector<std::string>& now, const std::vector<std::string>& later) {
+#ifndef __EMSCRIPTEN__ // Browser builds have no threads. There every file is loaded when it is needed, as before.
+    if (mFileWorkers == nullptr) {
+        mFileWorkers = std::make_unique<BackgroundWorkers>(2, []() {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        });
+    }
+    if (mLoadAheadPlan != nullptr) {
+        mLoadAheadPlan->dropped = true;
+    }
+    mLoadAheadPlan = std::make_shared<LoadAheadPlan>();
+    mLoadAheadPlan->workers = mFileWorkers.get();
+    mLoadAheadPlan->resources = Ship::Context::GetRawInstance()->GetResourceManager();
+    for (const std::string& path : now) {
+        AddToPlan(mLoadAheadPlan, path, true);
+    }
+    for (const std::string& path : later) {
+        AddToPlan(mLoadAheadPlan, path, false);
+    }
+#endif
+}
+
+void Interpreter::AddToPlan(const std::shared_ptr<LoadAheadPlan>& plan, const std::string& path, bool urgent) {
+    const std::string file = plan->resources->OtrSignatureCheck(path.c_str()) ? path.substr(7) : path;
+    {
+        const std::lock_guard lock(plan->mutex);
+        if (!plan->files.insert(CRC64(file.c_str())).second) {
+            return;
+        }
+    }
+    plan->workers->Add([plan, file, urgent]() { LoadFileAhead(plan, file, urgent); }, urgent);
+}
+
+// Runs on a thread of its own.
+void Interpreter::LoadFileAhead(const std::shared_ptr<LoadAheadPlan>& plan, const std::string& path, bool urgent) {
+    if (plan->dropped) {
+        return;
+    }
+    std::shared_ptr<DisplayList> list;
+    try {
+        list = std::dynamic_pointer_cast<DisplayList>(plan->resources->LoadResourceProcess(path));
+    } catch (const std::exception& e) { SPDLOG_ERROR("Loading {} ahead failed: {}", path, e.what()); }
+    if (list == nullptr) {
+        return; // vertices or a texture
+    }
+
+    const std::unordered_set<const char*> strings(list->Strings.begin(), list->Strings.end());
+    uint64_t last = 0; // most vertices come from the same file as those before
+    const std::vector<Gfx>& commands = list->Instructions;
+    for (size_t i = 0; i < commands.size() && !plan->dropped; i++) {
+        switch ((int8_t)(commands[i].words.w0 >> 24)) {
+            case OTR_G_SETTIMG_OTR_HASH:
+            case OTR_G_DL_OTR_HASH:
+            case OTR_G_VTX_OTR_HASH:
+            case OTR_G_BRANCH_Z_OTR:
+            case OTR_G_MTX_OTR:
+                if (++i < commands.size()) {
+                    const uint64_t hash = ((uint64_t)commands[i].words.w0 << 32) + commands[i].words.w1;
+                    if (hash != last) {
+                        last = hash;
+                        const char* file = plan->resources->GetArchiveManager()->HashToCString(hash);
+                        if (file != nullptr) {
+                            AddToPlan(plan, file, urgent);
+                        }
+                    }
+                }
+                break;
+            case OTR_G_MARKER:
+            case OTR_G_MOVEMEM_HASH:
+                i++;
+                break;
+            case OTR_G_SETTIMG_OTR_FILEPATH:
+            case OTR_G_DL_OTR_FILEPATH:
+            case OTR_G_VTX_OTR_FILEPATH:
+            case OTR_G_MTX_OTR_FILEPATH: {
+                const char* file = (const char*)commands[i].words.w1;
+                if (strings.contains(file)) {
+                    AddToPlan(plan, file, urgent);
+                }
+                break;
+            }
+        }
+    }
 }
 
 void Interpreter::TextureCacheClear() {
@@ -1937,6 +2051,12 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     mPackedVertices[vtx_idx].generation = 0;
 }
 
+// In the first or the second cycle
+static bool BlendsIntoPicture(uint32_t mode) {
+    return ((mode & (3 << 20)) == (G_BL_CLR_MEM << 20) && (mode & (3 << 16)) == (G_BL_1MA << 16)) ||
+           ((mode & (3 << 22)) == (G_BL_CLR_MEM << 22) && (mode & (3 << 18)) == (G_BL_1MA << 18));
+}
+
 // Works out everything a triangle needs from the RDP and RSP state, and passes changes on to the backend: depth, decal
 // mode, viewport, scissor, textures, samplers, shader and blending. This used to be the first part of GfxSpTri1 and ran
 // for every triangle. Now it runs once after the state may have changed (see gfx_step).
@@ -1978,10 +2098,7 @@ void Interpreter::PrepareTriState(bool is_rect) {
 
     uint64_t cc_id = mRdp->combine_mode;
     uint64_t cc_options = 0;
-    bool use_alpha = ((mRdp->other_mode_l & (3 << 20)) == (G_BL_CLR_MEM << 20) &&
-                      (mRdp->other_mode_l & (3 << 16)) == (G_BL_1MA << 16)) ||
-                     ((mRdp->other_mode_l & (3 << 22)) == (G_BL_CLR_MEM << 22) &&
-                      (mRdp->other_mode_l & (3 << 18)) == (G_BL_1MA << 18));
+    bool use_alpha = BlendsIntoPicture(mRdp->other_mode_l);
     uint8_t blend_src = mRdp->other_mode_l >> 30;
     bool use_blend_color = blend_src == G_BL_CLR_BL;
     bool use_fog = blend_src == G_BL_CLR_FOG || use_blend_color;
@@ -3346,8 +3463,7 @@ void Interpreter::Gfxs2dexBgCopy(F3DuObjBg* bg) {
     RawTexMetadata rawTexMetadata = {};
 
     if ((bool)gfx_check_image_signature((char*)data)) {
-        std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(
-            Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess((char*)data));
+        std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(LoadForPicture((char*)data));
         texFlags = tex->Flags;
         rawTexMetadata.width = tex->Width;
         rawTexMetadata.height = tex->Height;
@@ -3383,8 +3499,7 @@ void Interpreter::Gfxs2dexBg1cyc(F3DuObjBg* bg) {
     RawTexMetadata rawTexMetadata = {};
 
     if ((bool)gfx_check_image_signature((char*)data)) {
-        std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(
-            Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess((char*)data));
+        std::shared_ptr<Fast::Texture> tex = std::static_pointer_cast<Fast::Texture>(LoadForPicture((char*)data));
         texFlags = tex->Flags;
         rawTexMetadata.width = tex->Width;
         rawTexMetadata.height = tex->Height;
@@ -3623,8 +3738,7 @@ bool gfx_mtx_otr_filepath_handler_custom_f3dex2(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = *cmd0;
     const char* fileName = (const char*)cmd->words.w1;
-    const int32_t* mtx = (const int32_t*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(
-        (const char*)fileName);
+    const int32_t* mtx = (const int32_t*)PointerForPicture((const char*)fileName);
 
     if (mtx != NULL) {
         gfx->GfxSpMatrix(C0(0, 8) ^ F3DEX2_G_MTX_PUSH, mtx);
@@ -3637,8 +3751,7 @@ bool gfx_mtx_otr_filepath_handler_custom_f3d(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = *cmd0;
     const char* fileName = (const char*)cmd->words.w1;
-    const int32_t* mtx = (const int32_t*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(
-        (const char*)fileName);
+    const int32_t* mtx = (const int32_t*)PointerForPicture((const char*)fileName);
 
     if (mtx != NULL) {
         gfx->GfxSpMatrix(C0(16, 8), mtx);
@@ -3660,8 +3773,7 @@ bool gfx_mtx_otr_handler_custom_f3dex2(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
     const uint64_t hash = ((uint64_t)cmd->words.w0 << 32) + cmd->words.w1;
-    const int32_t* mtx =
-        (const int32_t*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+    const int32_t* mtx = (const int32_t*)PointerForPicture(hash);
 
     if (mtx != NULL) {
         Interpreter* gfx = mInstance.lock().get();
@@ -3679,8 +3791,7 @@ bool gfx_mtx_otr_handler_custom_f3d(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
 
     const uint64_t hash = ((uint64_t)cmd->words.w0 << 32) + cmd->words.w1;
-    const int32_t* mtx =
-        (const int32_t*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+    const int32_t* mtx = (const int32_t*)PointerForPicture(hash);
     if (mtx != nullptr) {
         cmd--;
         gfx->GfxSpMatrix(C0(16, 8), mtx);
@@ -3746,11 +3857,9 @@ bool gfx_movemem_handler_otr(F3DGfx** cmd0) {
     const uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
     if (ucode_handler_index == ucode_f3dex2) {
-        gfx->GfxSpMovememF3dex2(index, offset,
-                                Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash));
+        gfx->GfxSpMovememF3dex2(index, offset, PointerForPicture(hash));
     } else {
-        auto light =
-            (Fast::LightEntry*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+        auto light = (Fast::LightEntry*)PointerForPicture(hash);
         uintptr_t data = (uintptr_t)&light->Ambient;
         gfx->GfxSpMovememF3d(index, offset, (void*)(data + (hasOffset == 1 ? 0x8 : 0)));
     }
@@ -3886,6 +3995,7 @@ static F3DVtx* ResolveHashVertices(F3DGfx* cmd) {
 
     // The CRC64 hash is in the second part of the command
     const uint64_t hash = ((uint64_t)cmd[1].words.w0 << 32) + cmd[1].words.w1;
+    const FirstTimeWorkTimer timer(gFirstTimeWorks.files, LOADED_ALREADY_MS);
     auto resourceMgr = Ship::Context::GetRawInstance()->GetResourceManager();
     auto res = resourceMgr->LoadResource(hash);
     F3DVtx* vtx = (F3DVtx*)resourceMgr->GetResourceRawPointer(res);
@@ -3925,8 +4035,7 @@ bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
 }
 
 static F3DVtx* ResolveFilepathVertices(const F3DGfx* cmd) {
-    F3DVtx* vtx = (F3DVtx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(
-        (const char*)cmd[0].words.w1);
+    F3DVtx* vtx = (F3DVtx*)PointerForPicture((const char*)cmd[0].words.w1);
     return vtx != nullptr ? vtx + (cmd[1].words.w1 & 0xFFFF) : nullptr;
 }
 
@@ -4056,30 +4165,55 @@ static void AddNormals(std::vector<StaticMeshVertex>& vertices, const std::vecto
         }
     }
 
-    const auto position = [&](uint32_t corner) {
-        const float* p = vertices[indices[corner]].pos;
-        return Vector{ p[0], p[1], p[2] };
-    };
-    std::vector<uint32_t> corners(indices.size());
-    std::iota(corners.begin(), corners.end(), 0);
-    std::sort(corners.begin(), corners.end(), [&](uint32_t a, uint32_t b) { return position(a) < position(b); });
-    for (size_t begin = 0, end; begin < corners.size(); begin = end) {
-        for (end = begin + 1; end < corners.size() && position(corners[end]) == position(corners[begin]); end++) {}
-        for (size_t c = begin; c < end; c++) {
-            const uint32_t vertex = indices[corners[c]];
-            const Vector& mine = own[vertex];
-            Vector sum{};
-            for (size_t other = begin; other < end; other++) {
-                const Vector& face = faces[corners[other] / 3];
-                const float along = dot(face, mine);
-                if (along > 0.0f && along * along >= 0.5f * dot(face, face) * dot(mine, mine)) {
-                    add(sum, face);
-                }
+    // Vertices in the same place get the same number. The table has a slot for every number and at least as many empty
+    // ones, which is several times faster than sorting.
+    constexpr uint32_t EMPTY = UINT32_MAX;
+    std::vector<uint32_t> table(std::bit_ceil(vertices.size() * 2), EMPTY), place(vertices.size());
+    uint32_t places = 0;
+    for (size_t v = 0; v < vertices.size(); v++) {
+        const float* p = vertices[v].pos;
+        uint64_t hash = 0;
+        for (int i = 0; i < 3; i++) {
+            hash = (hash ^ std::bit_cast<uint32_t>(p[i] + 0.0f)) * 0x9E3779B97F4A7C15ull; // + 0 makes -0 the same as 0
+            hash ^= hash >> 32;
+        }
+        size_t slot = hash & (table.size() - 1);
+        while (table[slot] != EMPTY && !std::equal(p, p + 3, vertices[table[slot]].pos)) {
+            slot = (slot + 1) & (table.size() - 1);
+        }
+        if (table[slot] == EMPTY) {
+            table[slot] = (uint32_t)v;
+            place[v] = places++;
+        } else {
+            place[v] = place[table[slot]];
+        }
+    }
+
+    // The faces around every place: those of place n are touching[first[n]] to touching[first[n + 1] - 1].
+    std::vector<uint32_t> first(places + 1), touching(indices.size());
+    for (const uint32_t v : indices) {
+        first[place[v] + 1]++;
+    }
+    std::partial_sum(first.begin(), first.end(), first.begin());
+    std::vector<uint32_t> next(first.begin(), first.end() - 1);
+    for (size_t corner = 0; corner < indices.size(); corner++) {
+        touching[next[place[indices[corner]]]++] = (uint32_t)(corner / 3);
+    }
+
+    for (size_t v = 0; v < vertices.size(); v++) {
+        const Vector& mine = own[v];
+        const float needed = 0.5f * dot(mine, mine);
+        Vector sum{};
+        for (uint32_t t = first[place[v]]; t < first[place[v] + 1]; t++) {
+            const Vector& face = faces[touching[t]];
+            const float along = dot(face, mine);
+            if (along > 0.0f && along * along >= needed * dot(face, face)) {
+                add(sum, face);
             }
-            const float length = std::sqrt(dot(sum, sum));
-            for (int i = 0; i < 3; i++) {
-                vertices[vertex].normal[i] = length > 0.0f ? (int8_t)std::lround(sum[i] / length * 127.0f) : 0;
-            }
+        }
+        const float length = std::sqrt(dot(sum, sum));
+        for (int i = 0; i < 3; i++) {
+            vertices[v].normal[i] = length > 0.0f ? (int8_t)std::lround(sum[i] / length * 127.0f) : 0;
         }
     }
 }
@@ -4702,11 +4836,13 @@ uint32_t Interpreter::PointLightsReaching(const float lo[3], const float hi[3]) 
 
 // The triangle state has to be prepared.
 void Interpreter::RecordShadowCaster(const StaticRun& run, bool sun) {
-    const TriState& ts = mTriState;
-    const bool cutout = ts.use_alpha && (mRdp->other_mode_l & CVG_X_ALPHA) == CVG_X_ALPHA;
-    if ((mRdp->other_mode_l & Z_UPD) == 0 || (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_DEC ||
-        (ts.use_alpha && !cutout)) {
+    const uint32_t mode = mRdp->other_mode_l;
+    const bool cutout = (mode & CVG_X_ALPHA) == CVG_X_ALPHA;
+    if ((mode & Z_UPD) == 0 || (mode & ZMODE_DEC) == ZMODE_DEC || (!cutout && BlendsIntoPicture(mode))) {
         return;
+    }
+    if (cutout && !mTriState.valid) {
+        PrepareTriState(false); // for the texture
     }
 
     ShadowCaster& caster = mShadowCasters.emplace_back();
@@ -4750,8 +4886,7 @@ void Interpreter::FillWorldMatrix(const StaticRun& run, float world[3][4], float
 void Interpreter::RecordShadowTriangle(const LoadedVertex* const v[3]) {
     const uint32_t mode = mRdp->other_mode_l;
     const bool solid = (mRsp->extra_geometry_mode & G_EX_SUN_SHADOWS) != 0;
-    const bool blends = ((mode & (3 << 20)) == (G_BL_CLR_MEM << 20) && (mode & (3 << 16)) == (G_BL_1MA << 16)) ||
-                        ((mode & (3 << 22)) == (G_BL_CLR_MEM << 22) && (mode & (3 << 18)) == (G_BL_1MA << 18));
+    const bool blends = BlendsIntoPicture(mode);
     if ((mRsp->geometry_mode & G_ZBUFFER) == 0 || (mode & ZMODE_DEC) == ZMODE_DEC ||
         (((mode & Z_UPD) == 0 || blends) && !solid) || mMovingShadows.NumCorners() >= MAX_SHADOW_TRIANGLES * 3 ||
         // Menus and things in front of the camera have their own
@@ -4823,6 +4958,9 @@ void Interpreter::GroupMovingShadows() {
     }
 }
 
+// A picture spends at most about this long on getting things ready that aren't in view yet.
+static constexpr float PREPARE_MS = 1.0f;
+
 bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     // A custom shader brings its own vertex shader.
     if (!mStaticGeometryEnabled || !mRapi->SupportsStaticMeshes() || ucode_handler_index != ucode_f3dex2 ||
@@ -4864,9 +5002,6 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     }
     if (mRecordShadows) {
         // Also for what the camera doesn't see: its shadow may still be in view.
-        if (!mTriState.valid) {
-            PrepareTriState(false);
-        }
         RecordShadowCaster(run, shadows);
     }
 
@@ -4888,7 +5023,7 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
 
     // Draw it, unless it is out of view or culls both sides.
     const uint32_t cull = mRsp->geometry_mode & get_attr(CULL_BOTH);
-    if (outside != 0 && !run.prepared) {
+    if (outside != 0 && !run.prepared && gFirstTimeWorks.Ms() < PREPARE_MS) {
         // The camera may turn towards it at any time.
         if (!mTriState.valid) {
             PrepareTriState(false);
@@ -4964,8 +5099,7 @@ void Interpreter::LoadSkippedVertices(uint64_t slots) {
 bool gfx_dl_otr_filepath_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     char* fileName = (char*)cmd->words.w1;
-    F3DGfx* nDL =
-        (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer((const char*)fileName);
+    F3DGfx* nDL = (F3DGfx*)PointerForPicture((const char*)fileName);
 
     if (C0(16, 1) == 0 && nDL != nullptr) {
         g_exec_stack.call(*cmd0, nDL);
@@ -5018,7 +5152,7 @@ bool gfx_dl_otr_hash_handler_custom(F3DGfx** cmd0) {
 
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
-        F3DGfx* gfx = (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+        F3DGfx* gfx = (F3DGfx*)PointerForPicture(hash);
 
         if (gfx != 0) {
             g_exec_stack.call(cmd, gfx);
@@ -5077,7 +5211,7 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
         (gfx->mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
-        F3DGfx* gfx = (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+        F3DGfx* gfx = (F3DGfx*)PointerForPicture(hash);
 
         if (gfx != 0) {
             (*cmd0) = gfx;
@@ -5330,9 +5464,7 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
         return false;
     }
 
-    std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(
-        Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(
-            Ship::Context::GetRawInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash)));
+    std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(LoadForPicture(fileName));
     if (texture != nullptr) {
         texFlags = texture->Flags;
         rawTexMetadata.width = texture->Width;
@@ -5386,8 +5518,7 @@ bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
     uint32_t texFlags = 0;
     RawTexMetadata rawTexMetadata = {};
 
-    std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(
-        Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(fileName));
+    std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(LoadForPicture(fileName));
     if (texture != nullptr) {
         Interpreter* gfx = mInstance.lock().get();
         texFlags = texture->Flags;
@@ -6308,6 +6439,7 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
 }
 
 void Interpreter::Destroy() {
+    mFileWorkers.reset();
     // TODO: should also destroy rapi, and any other resources acquired in fast3d
     free(mTexUploadBuffer);
     mWapi->Destroy();
@@ -6455,10 +6587,12 @@ void Interpreter::LogSlowPicture() {
         if (time > 12.0f && time > 3.0f * mUsualPictureTime) {
             const FirstTimeWorks& w = gFirstTimeWorks;
             SPDLOG_WARN(
-                "Slow picture: {:.1f} ms instead of {:.1f}. Drawing took {:.1f} ms. New in it: {} shaders {:.1f} "
-                "ms, {} textures {:.1f} ms, {} files {:.1f} ms, {} meshes {:.1f} ms",
-                time, mUsualPictureTime, mPictureDrawTime, w.shaders.count, w.shaders.ms, w.textures.count,
-                w.textures.ms, w.files.count, w.files.ms, w.meshes.count, w.meshes.ms);
+                "Slow picture: {:.1f} ms instead of {:.1f}. Drawing took {:.1f} ms, showing it {:.1f}, the game "
+                "{:.1f}. New in it: {} shaders {:.1f} ms, {} textures {:.1f} ms, {} files {:.1f} ms, {} meshes "
+                "{:.1f} ms",
+                time, mUsualPictureTime, mPictureDrawTime, mPictureShowTime, time - mPictureDrawTime - mPictureShowTime,
+                w.shaders.count, w.shaders.ms, w.textures.count, w.textures.ms, w.files.count, w.files.ms,
+                w.meshes.count, w.meshes.ms);
         }
         mUsualPictureTime += (std::min(time, 3.0f * mUsualPictureTime) - mUsualPictureTime) * 0.05f;
     }
@@ -6546,10 +6680,13 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
 }
 
 void Interpreter::EndFrame() {
+    // This also waits for the graphics card and the screen.
+    const auto start = std::chrono::steady_clock::now();
     mRapi->EndFrame();
     mWapi->SwapBuffersBegin();
     mRapi->FinishRender();
     mWapi->SwapBuffersEnd();
+    mPictureShowTime = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
 void gfx_set_target_ucode(UcodeHandlers ucode) {
@@ -6835,6 +6972,13 @@ extern "C" int gfx_create_framebuffer(uint32_t width, uint32_t height, uint32_t 
 
 extern "C" void gfx_texture_cache_clear() {
     Fast::mInstance.lock().get()->TextureCacheClear();
+}
+
+// See Interpreter::LoadAhead.
+void gfx_load_ahead(const std::vector<std::string>& now, const std::vector<std::string>& later) {
+    if (const std::shared_ptr<Fast::Interpreter> interpreter = Fast::mInstance.lock()) {
+        interpreter->LoadAhead(now, later);
+    }
 }
 
 extern "C" void gfx_static_geometry_changed(const void* data, size_t size) {

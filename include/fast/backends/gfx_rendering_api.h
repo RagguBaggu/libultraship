@@ -172,20 +172,34 @@ struct FirstTimeWork {
 };
 struct FirstTimeWorks {
     FirstTimeWork shaders, textures, files, meshes;
+    float Ms() const {
+        return shaders.ms + textures.ms + files.ms + meshes.ms;
+    }
 };
 inline FirstTimeWorks gFirstTimeWorks;
 
 class FirstTimeWorkTimer {
   public:
-    explicit FirstTimeWorkTimer(FirstTimeWork& work) : mWork(work) {
+    // Work that takes less than minMs isn't counted: it was already done.
+    explicit FirstTimeWorkTimer(FirstTimeWork& work, float minMs = 0.0f)
+        : mWork(work), mMinMs(minMs), mBefore(sCounted) {
     }
     ~FirstTimeWorkTimer() {
-        mWork.ms += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - mStart).count();
-        mWork.count++;
+        const std::chrono::duration<float, std::milli> time = std::chrono::steady_clock::now() - mStart;
+        // Without the timers that ran inside this one
+        const float ms = time.count() - (float)(sCounted - mBefore);
+        if (ms >= mMinMs) {
+            mWork.ms += ms;
+            mWork.count++;
+            sCounted += ms;
+        }
     }
 
   private:
+    static inline double sCounted = 0.0; // by all timers
     FirstTimeWork& mWork;
+    const float mMinMs;
+    const double mBefore;
     const std::chrono::steady_clock::time_point mStart = std::chrono::steady_clock::now();
 };
 

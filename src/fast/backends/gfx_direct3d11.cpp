@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <filesystem>
 #include <optional>
 
 #include <map>
@@ -34,6 +35,7 @@
 #include "ship/Context.h"
 #include "ship/config/ConsoleVariable.h"
 #include "ship/window/Window.h"
+#include "ship/utils/StrHash64.h"
 
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/interpreter.h"
@@ -210,6 +212,8 @@ void GfxRenderingAPIDX11::Init() {
                       "D3DCompiler_47.dll not found");
     }
     mD3dCompile = (pD3DCompile)GetProcAddress(mCompilerModule, "D3DCompile");
+    mD3dCreateBlob = (decltype(mD3dCreateBlob))GetProcAddress(mCompilerModule, "D3DCreateBlob");
+    mCompiledShaders.Open(Ship::Context::GetPathRelativeToAppDirectory("compiled-shaders.bin"));
 
     // Create D3D11 mDevice
 
@@ -398,40 +402,17 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     CCFeatures cc_features;
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
 
-    char* buf;
-    size_t len, numFloats;
-
-    auto shader = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
-                                                   mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
-
-    buf = shader.data();
-    len = shader.size();
+    size_t numFloats;
+    const std::string source = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
+                                                                mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
 
     ComPtr<ID3DBlob> vs, ps;
-    ComPtr<ID3DBlob> error_blob;
-
-#if DEBUG_D3D
-    UINT compile_flags = D3DCOMPILE_DEBUG;
-#else
-    UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL2;
-#endif
-
-    HRESULT hr = mD3dCompile(buf, len, nullptr, nullptr, nullptr, "VSMain", "vs_4_0", compile_flags, 0,
-                             vs.GetAddressOf(), error_blob.GetAddressOf());
-
-    if (FAILED(hr)) {
-        char* err = (char*)error_blob->GetBufferPointer();
-        MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
-        throw Ship::HResultException(hr, "Vertex shader compilation failed");
-    }
-
-    hr = mD3dCompile(buf, len, nullptr, nullptr, nullptr, "PSMain", "ps_4_0", compile_flags, 0, ps.GetAddressOf(),
-                     error_blob.GetAddressOf());
-
-    if (FAILED(hr)) {
-        char* err = (char*)error_blob->GetBufferPointer();
-        MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
-        throw Ship::HResultException(hr, "Pixel shader compilation failed");
+    try {
+        vs = CompileShader(source, "VSMain", "vs_4_0");
+        ps = CompileShader(source, "PSMain", "ps_4_0");
+    } catch (const std::exception& e) {
+        MessageBoxA(mWindowBackend->GetWindowHandle(), e.what(), "Error", MB_OK | MB_ICONERROR);
+        throw;
     }
 
     struct ShaderProgramD3D11* prg = &mShaderProgramPool[std::make_pair(shader_id0, shader_id1)];
@@ -892,57 +873,81 @@ void GfxRenderingAPIDX11::DeleteStaticMesh(uint32_t id) {
     mStaticMeshes.erase(id);
 }
 
+CompiledShaderFile::Key CompiledShaderFile::MakeKey(const std::string& source, const char* entry, const char* target) {
+    const std::string all = std::string(DEBUG_D3D ? "debug " : "") + entry + " " + target + " " + source;
+    // Two different hashes, so that no two shaders get the same key by accident
+    uint64_t fnv = 0xCBF29CE484222325ull;
+    for (const char c : all) {
+        fnv = (fnv ^ (uint8_t)c) * 0x100000001B3ull;
+    }
+    return { crc64(all.data(), all.size()), fnv };
+}
+
+// Before every shader in the file
+struct CompiledShaderHeader {
+    CompiledShaderFile::Key key;
+    uint64_t check; // hash of the shader
+    uint64_t size;
+};
+
+void CompiledShaderFile::Open(const std::string& path) {
+    constexpr uint64_t MAX_FILE_SIZE = 64 << 20; // those of older versions of the game stay in it as well
+    std::error_code error;
+    uint64_t good = 0;
+    const uint64_t size = std::filesystem::file_size(path, error);
+    if (!error && size <= MAX_FILE_SIZE) {
+        std::ifstream file(path, std::ios::binary);
+        CompiledShaderHeader header;
+        while (file.read((char*)&header, sizeof(header)) && header.size <= size - good) {
+            std::vector<char> code(header.size);
+            if (!file.read(code.data(), code.size()) || crc64(code.data(), code.size()) != header.check) {
+                break;
+            }
+            mShaders[header.key] = std::move(code);
+            good += sizeof(header) + header.size;
+        }
+    }
+    if (!error && good < size) {
+        std::filesystem::resize_file(path, good, error); // the game was stopped while it wrote the last one
+    }
+    mFile.open(path, std::ios::binary | std::ios::app);
+    SPDLOG_INFO("{} compiled shaders from earlier runs in {}", mShaders.size(), path);
+}
+
+std::vector<char> CompiledShaderFile::Find(const Key& key) {
+    const std::lock_guard lock(mMutex);
+    const auto it = mShaders.find(key);
+    return it != mShaders.end() ? it->second : std::vector<char>();
+}
+
+void CompiledShaderFile::Add(const Key& key, const void* code, size_t size) {
+    const char* begin = (const char*)code;
+    const CompiledShaderHeader header = { key, crc64(code, size), size };
+    const std::lock_guard lock(mMutex);
+    if (mShaders.try_emplace(key, begin, begin + size).second) {
+        mFile.write((const char*)&header, sizeof(header));
+        mFile.write(begin, size);
+        mFile.flush();
+    }
+}
+
 ComPtr<ID3DBlob> GfxRenderingAPIDX11::CompileShader(const std::string& source, const char* entry, const char* target) {
     ComPtr<ID3DBlob> blob, error_blob;
+    const CompiledShaderFile::Key key = CompiledShaderFile::MakeKey(source, entry, target);
+    const std::vector<char> compiled = mCompiledShaders.Find(key);
+    if (!compiled.empty() && SUCCEEDED(mD3dCreateBlob(compiled.size(), blob.GetAddressOf()))) {
+        memcpy(blob->GetBufferPointer(), compiled.data(), compiled.size());
+        return blob;
+    }
     HRESULT hr = mD3dCompile(source.data(), source.size(), nullptr, nullptr, nullptr, entry, target,
-                             D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, blob.GetAddressOf(), error_blob.GetAddressOf());
+                             DEBUG_D3D ? D3DCOMPILE_DEBUG : D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, blob.GetAddressOf(),
+                             error_blob.GetAddressOf());
     if (FAILED(hr)) {
         const char* error = error_blob != nullptr ? (const char*)error_blob->GetBufferPointer() : "";
         throw Ship::HResultException(hr, std::string("Compiling ") + entry + " failed: " + error);
     }
+    mCompiledShaders.Add(key, blob->GetBufferPointer(), blob->GetBufferSize());
     return blob;
-}
-
-BackgroundWorkers::~BackgroundWorkers() {
-    {
-        const std::lock_guard lock(mMutex);
-        mStop = true;
-    }
-    mAdded.notify_all();
-    for (std::thread& thread : mThreads) {
-        thread.join();
-    }
-}
-
-void BackgroundWorkers::Add(std::function<void()> work, bool urgent) {
-    if (mThreads.empty()) {
-        const int count = std::clamp((int)std::thread::hardware_concurrency() / 2 - 1, 1, 4);
-        for (int i = 0; i < count; i++) {
-            mThreads.emplace_back([this]() { Run(); });
-        }
-    }
-    {
-        const std::lock_guard lock(mMutex);
-        (urgent ? mUrgent : mOther).push_back(std::move(work));
-    }
-    mAdded.notify_one();
-}
-
-void BackgroundWorkers::Run() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    std::unique_lock lock(mMutex);
-    while (true) {
-        mAdded.wait(lock, [this]() { return mStop || !mUrgent.empty() || !mOther.empty(); });
-        if (mStop) {
-            return;
-        }
-        auto& queue = mUrgent.empty() ? mOther : mUrgent;
-        const std::function<void()> work = std::move(queue.front());
-        queue.pop_front();
-        lock.unlock();
-        work();
-        lock.lock();
-    }
 }
 
 // Any thread may do this, but only one for the same shaders.

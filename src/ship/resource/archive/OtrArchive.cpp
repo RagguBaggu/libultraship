@@ -101,6 +101,7 @@ bool OtrArchive::Close() {
     if (!closed) {
         SPDLOG_ERROR("({}) Failed to close mpq {}", GetLastError(), mHandle);
     }
+    mHandle = nullptr;
 
     return closed;
 }

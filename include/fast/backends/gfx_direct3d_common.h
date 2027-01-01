@@ -6,16 +6,15 @@
 #include "../interpreter.h"
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
-#include <functional>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #include "gfx_rendering_api.h"
+#include "../BackgroundWorkers.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
 
@@ -75,20 +74,20 @@ struct ExtraShadersD3D11 {
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel; // none for plain static meshes: they use that of DrawTriangles
 };
 
-// Threads for work that no frame should wait for
-class BackgroundWorkers {
+// Keeps compiled shaders in a file for the next time the game runs: compiling one takes several milliseconds. After
+// Open, any thread may use it.
+class CompiledShaderFile {
   public:
-    ~BackgroundWorkers(); // drops what hasn't been started
-    void Add(std::function<void()> work, bool urgent);
+    using Key = std::array<uint64_t, 2>;
+    static Key MakeKey(const std::string& source, const char* entry, const char* target);
+    void Open(const std::string& path);
+    std::vector<char> Find(const Key& key); // empty if it isn't there
+    void Add(const Key& key, const void* code, size_t size);
 
   private:
-    void Run();
-
-    std::vector<std::thread> mThreads;
     std::mutex mMutex;
-    std::condition_variable mAdded;
-    std::deque<std::function<void()>> mUrgent, mOther;
-    bool mStop = false;
+    std::map<Key, std::vector<char>> mShaders;
+    std::ofstream mFile;
 };
 
 struct ShaderProgramD3D11 {
@@ -225,6 +224,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 
     HMODULE mCompilerModule;
     pD3DCompile mD3dCompile;
+    HRESULT(WINAPI* mD3dCreateBlob)(SIZE_T, ID3DBlob**);
+    CompiledShaderFile mCompiledShaders;
 
     uint32_t mMsaaNumQualityLevels[D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT];
 
@@ -350,7 +351,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     uint32_t mReadbackStagingW = 0;
     uint32_t mReadbackStagingH = 0;
 
-    BackgroundWorkers mShaderWorkers; // the last member, so that they stop before anything they use is gone
+    // The last member, so that they stop before anything they use is gone
+    BackgroundWorkers mShaderWorkers{ 4,
+                                      []() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); } };
 };
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,

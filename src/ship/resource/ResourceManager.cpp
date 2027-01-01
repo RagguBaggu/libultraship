@@ -155,39 +155,36 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
         }
     }
 
+    // Puts the resource, or that there is none, into the cache. Another thread could have loaded the same one in the
+    // meantime. Then that one stays, because pointers to it may be in use already, and our work is discarded.
+    const auto keep = [&](std::shared_ptr<IResource> loaded) {
+        std::variant<ResourceLoadError, std::shared_ptr<IResource>> line = ResourceLoadError::NotFound;
+        if (loaded != nullptr) {
+            line = loaded;
+        }
+        // The old value in `line` is destroyed after the lock is gone: resources may load others when that happens.
+        const std::lock_guard<std::mutex> lock(mMutex);
+        auto& cached = mResourceCache[identifier];
+        if (auto other = GetCachedResource(cached)) {
+            return other;
+        }
+        std::swap(cached, line);
+        return loaded;
+    };
+
     // Get the file from the OTR. It may be null when the resource exists only as a `.meta`
     // alias (no real file at this path); fall through so the loader can resolve the alias,
     // but only when a `.meta` for this path actually exists.
     auto file = LoadFileProcess(identifier.Path);
     if (file == nullptr && !mArchiveManager->HasFile(identifier.Path + ".meta")) {
         SPDLOG_TRACE("Failed to load resource file at path {}", identifier.Path);
-        mResourceCache[identifier] = ResourceLoadError::NotFound;
-        return nullptr;
+        return keep(nullptr);
     }
 
     // Transform the raw data into a resource
     auto resource = GetResourceLoader()->LoadResource(identifier.Path, file, initData);
 
-    // Another thread could have loaded the resource while we were processing, so we want to check before setting to
-    // the cache.
-    cachedResource = GetCachedResource(identifier, true);
-
-    {
-        const std::lock_guard<std::mutex> lock(mMutex);
-
-        if (cachedResource != nullptr) {
-            // If another thread has already loaded this resource, discard the work we already did and return from
-            // cache.
-            resource = cachedResource;
-        }
-
-        // Set the cache to the loaded resource
-        if (resource != nullptr) {
-            mResourceCache[identifier] = resource;
-        } else {
-            mResourceCache[identifier] = ResourceLoadError::NotFound;
-        }
-    }
+    resource = keep(resource);
 
     if (resource != nullptr) {
         SPDLOG_TRACE("Loaded Resource {} on ResourceManager", identifier.Path);
@@ -423,9 +420,10 @@ size_t ResourceManager::UnloadResource(const ResourceIdentifier& identifier) {
     std::variant<ResourceLoadError, std::shared_ptr<IResource>> value = nullptr;
     size_t ret = 0;
     // We can only erase the resource if we have any resources for that owner.
-    if (mResourceCache.contains(identifier)) {
-        const std::lock_guard<std::mutex> lock(mMutex);
-        mResourceCache.erase(identifier);
+    const std::lock_guard<std::mutex> lock(mMutex);
+    if (const auto it = mResourceCache.find(identifier); it != mResourceCache.end()) {
+        value = std::move(it->second);
+        mResourceCache.erase(it);
     }
 
     return ret;

@@ -1,6 +1,8 @@
 #include "ship/resource/archive/ArchiveManager.h"
 
 #include <filesystem>
+#include <mutex>
+#include <shared_mutex>
 #include "spdlog/spdlog.h"
 
 #include "ship/resource/archive/Archive.h"
@@ -14,6 +16,10 @@
 #include "ship/utils/StrHash64.h"
 
 namespace Ship {
+// For mHashes and mFileToArchive of all managers. Files are loaded by several threads, and now and then an archive is
+// added while they do.
+static std::shared_mutex sFilesMutex;
+
 ArchiveManager::ArchiveManager() {
 }
 
@@ -61,12 +67,19 @@ std::vector<std::shared_ptr<File>> ArchiveManager::LoadFileFromAllLayers(const s
 }
 
 std::shared_ptr<File> ArchiveManager::LoadFile(uint64_t hash) {
-    auto archive = mFileToArchive[hash];
-    if (archive == nullptr) {
-        return nullptr;
+    std::shared_ptr<Archive> archive;
+    std::string filePath;
+    {
+        const std::shared_lock lock(sFilesMutex);
+        const auto file = mFileToArchive.find(hash);
+        const auto name = mHashes.find(hash);
+        if (file == mFileToArchive.end() || file->second == nullptr || name == mHashes.end()) {
+            return nullptr;
+        }
+        archive = file->second;
+        filePath = name->second;
     }
-
-    return archive->LoadFile(hash);
+    return archive->LoadFile(filePath);
 }
 
 bool ArchiveManager::HasFile(const std::string& filePath) {
@@ -74,14 +87,18 @@ bool ArchiveManager::HasFile(const std::string& filePath) {
 }
 
 bool ArchiveManager::HasFile(uint64_t hash) {
+    const std::shared_lock lock(sFilesMutex);
     return mFileToArchive.count(hash) > 0;
 }
 
 std::shared_ptr<Archive> ArchiveManager::GetArchiveFromFile(const std::string& filePath) {
-    return mFileToArchive[CRC64(filePath.c_str())];
+    const std::shared_lock lock(sFilesMutex);
+    const auto it = mFileToArchive.find(CRC64(filePath.c_str()));
+    return it != mFileToArchive.end() ? it->second : nullptr;
 }
 
 int32_t ArchiveManager::GetFilePriority(const std::string& filePath) {
+    const std::shared_lock lock(sFilesMutex);
     auto it = mFileToArchive.find(CRC64(filePath.c_str()));
     if (it == mFileToArchive.end() || it->second == nullptr) {
         return -1;
@@ -162,8 +179,11 @@ void ArchiveManager::ResetVirtualFileSystem() {
     auto archives = mArchives;
     mArchives.clear();
     mGameVersions.clear();
-    mHashes.clear();
-    mFileToArchive.clear();
+    {
+        const std::unique_lock lock(sFilesMutex);
+        mHashes.clear();
+        mFileToArchive.clear();
+    }
     for (const auto& archive : archives) {
         archive->Unload();
         archive->Load();
@@ -176,6 +196,7 @@ bool ArchiveManager::WriteFile(std::shared_ptr<Archive> archive, const std::stri
     if (archive) {
         if (archive->WriteFile(filePath, data)) {
             auto hash = CRC64(filePath.c_str());
+            const std::unique_lock lock(sFilesMutex);
             mHashes[hash] = filePath;
             mFileToArchive[hash] = archive;
             return true; // Successfully wrote file
@@ -214,6 +235,7 @@ void ArchiveManager::SetArchives(std::shared_ptr<std::vector<std::shared_ptr<Arc
 }
 
 const std::string* ArchiveManager::HashToString(uint64_t hash) const {
+    const std::shared_lock lock(sFilesMutex);
     auto it = mHashes.find(hash);
     return it != mHashes.end() ? &it->second : nullptr;
 }
@@ -302,6 +324,7 @@ std::shared_ptr<Archive> ArchiveManager::AddArchive(std::shared_ptr<Archive> arc
         mGameVersions.push_back(archive->GetGameVersion());
     }
     const auto fileList = archive->ListFiles();
+    const std::unique_lock lock(sFilesMutex);
     for (auto& [hash, filename] : *fileList.get()) {
         mHashes[hash] = filename;
         mFileToArchive[hash] = archive;

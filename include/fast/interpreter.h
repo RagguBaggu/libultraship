@@ -433,6 +433,8 @@ struct StaticRunKeyHash {
     }
 };
 
+class BackgroundWorkers;
+
 class Interpreter {
   public:
     Interpreter();
@@ -589,6 +591,9 @@ class Interpreter {
     // For display lists or vertices that are freed or changed in place. Can be called from any thread. The resources
     // Vertex and DisplayList report themselves when they are freed, so only code that patches them has to call it.
     static void StaticGeometryChanged(const void* data, size_t size);
+    // Loads these display lists and all files they use on threads of their own, so that no picture has to wait for
+    // them: first those that are needed now, then the others. What is left of the last call is dropped.
+    void LoadAhead(const std::vector<std::string>& now, const std::vector<std::string>& later);
     // Loads vertices that a static run skipped, for commands that use them after the run.
     void LoadSkippedVertices(uint64_t slots);
     uint64_t mSkippedVertices = 0; // one bit per slot of the RSP vertex buffer
@@ -613,7 +618,12 @@ class Interpreter {
     void RecordShadowCaster(const StaticRun& run, bool sun);
     void LogSlowPicture();
     std::chrono::steady_clock::time_point mPictureStart{};
-    float mPictureDrawTime = 0.0f, mUsualPictureTime = 0.0f; // in milliseconds
+    float mPictureDrawTime = 0.0f, mPictureShowTime = 0.0f, mUsualPictureTime = 0.0f; // in milliseconds
+    struct LoadAheadPlan;
+    static void AddToPlan(const std::shared_ptr<LoadAheadPlan>& plan, const std::string& path, bool urgent);
+    static void LoadFileAhead(const std::shared_ptr<LoadAheadPlan>& plan, const std::string& path, bool urgent);
+    std::shared_ptr<LoadAheadPlan> mLoadAheadPlan;
+    std::unique_ptr<BackgroundWorkers> mFileWorkers;
     void RecordShadowTriangle(const LoadedVertex* const v[3]);
     int64_t FillCasterTexture(float uv[4], float texClamp[4]) const;
     void GroupMovingShadows();
