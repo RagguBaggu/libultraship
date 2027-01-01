@@ -39,6 +39,7 @@
 
 #include "fast/interpreter.h"
 #include "fast/game_parts.h"
+#include "fast/painted_light.h"
 #include "fast/BackgroundWorkers.h"
 #include "fast/resource/type/DisplayList.h"
 #include "fast/lus_gbi.h"
@@ -1764,17 +1765,26 @@ static float sAmbientBoost = 0.0f;
 // windows, stay as they are.
 static float sSceneBrightness = 0.0f;
 
-// The same as in the static vertex shaders.
-static void AdjustPaintedLight(RGBA& color) {
+// For rooms the same as in the static vertex shaders. What an actor draws has no windows, so there bright colours
+// follow the scene like all others: a shutter that is painted white must not shine in a dark room.
+static void AdjustPaintedLight(RGBA& color, bool room) {
     const float painted = std::max({ color.r, color.g, color.b }) / 255.0f;
     const float t = std::min(painted / 0.04f, 1.0f);
-    const float level = std::exp2(sSceneBrightness * (1.0f - painted * painted));
+    const float level = std::exp2(sSceneBrightness * (room ? 1.0f - painted * painted : 1.0f));
     const float largest = std::min(painted * level, 1.0f);
     for (uint8_t* c : { &color.r, &color.g, &color.b }) {
         const float value = std::min(*c / 255.0f * level, 1.0f);
         const float hue = 0.5f + 0.5f * value / std::max(largest, 0.001f);
         *c = (uint8_t)std::lround((value + sAmbientBoost * (1.0f - value) * hue * t * t * (3.0f - 2.0f * t)) * 255.0f);
     }
+}
+
+// Whether the colours of the next vertices are light painted on something solid that an actor draws, see
+// painted_light.h.
+static bool IsPaintedActor(uint32_t extra_geometry_mode, uint32_t geometry_mode, uint32_t other_mode_l) {
+    const bool solid = (other_mode_l & Z_UPD) != 0 || (other_mode_l & ZMODE_DEC) == ZMODE_DEC;
+    return (geometry_mode & G_LIGHTING) == 0 && ((extra_geometry_mode & G_EX_PAINTED_LIGHT_SEE_THROUGH) != 0 ||
+                                                 ((extra_geometry_mode & G_EX_PAINTED_LIGHT) != 0 && solid));
 }
 
 // Lights_BindPoint in the game marks the lights with this. They come from torches, flames or Navi.
@@ -1794,10 +1804,11 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         mSkippedVertices &= ~(~0ull >> (MAX_VERTICES - std::min<size_t>(n_vertices, MAX_VERTICES)) << dest_index);
     }
     // Menus have a camera of their own.
+    const bool painted = IsPaintedActor(mRsp->extra_geometry_mode, geometry_mode, mRdp->other_mode_l);
     const bool in_scene = (mSunShadows == SunShadows::On || mPointLights == PointLights::On) &&
-                          (geometry_mode & G_LIGHTING) != 0 &&
+                          ((geometry_mode & G_LIGHTING) != 0 || painted) &&
                           memcmp(mRsp->P_matrix, mShadowViewProjection, sizeof(mShadowViewProjection)) == 0;
-    const bool in_sun = in_scene && mSunShadows == SunShadows::On;
+    const bool in_sun = in_scene && mSunShadows == SunShadows::On && !painted;
     const bool room_lights = in_scene && mPointLights == PointLights::On;
     uint32_t lights = 0;
     float to_world[3][3]; // for normals, which all have about the same length
@@ -1814,7 +1825,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             }
         }
         if (room_lights) {
-            lights = PointLightsReaching(lo, hi);
+            lights = PointLightsReaching(lo, hi, false);
             for (int j = 0; j < 3; j++) {
                 const float scale = 127.0f * std::hypot(mtx[j][0], mtx[j][1], mtx[j][2]);
                 for (int k = 0; k < 3; k++) {
@@ -1984,14 +1995,14 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.r = v->cn[0];
             d->color.g = v->cn[1];
             d->color.b = v->cn[2];
-            if ((sAmbientBoost > 0.0f || sSceneBrightness != 0.0f) &&
-                (mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0) {
-                AdjustPaintedLight(d->color);
+            const bool room = (mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0;
+            if ((sAmbientBoost > 0.0f || sSceneBrightness != 0.0f) && (room || painted)) {
+                AdjustPaintedLight(d->color, room);
             }
         }
 
-        if (mPointLights == PointLights::On && !room_lights) {
-            // It may share a triangle with others that these lights reach.
+        if (mPointLights == PointLights::On && (!room_lights || painted)) {
+            // It has no normal, or no lights reach it and it shares a triangle with others that they do reach.
             const uint8_t color[3] = { d->color.r, d->color.g, d->color.b };
             for (int j = 0; j < 3; j++) {
                 d->lit.shade[j] = color[j] / 255.0f;
@@ -4668,24 +4679,72 @@ struct PointLight {
     float position[3];
     float reach;
     float color[3];
-    int id;       // stays the same while the light exists
-    bool shadows; // may have some
+    int id;         // stays the same while the light exists
+    bool shadows;   // may have some
+    int beam = -1;  // in sLightBeams, if the light comes through a window
+    int number = 0; // 1 + number in PointLightConstants::shadows, 0 = casts none in this frame
 };
 static std::vector<PointLight> sPointLights;
+
+// Light that comes through a window and goes on in one direction
+struct LightBeam {
+    float toBeam[3][4]; // see PointLightConstants::beams
+    float direction[3];
+    float length;
+    LightBeamShape shape;
+    float lo[3], hi[3]; // what the beam lies in
+};
+static std::vector<LightBeam> sLightBeams;
+
+// Across and up the window, -1 to 1, and the way from there
+static std::array<float, 3> PlaceInBeam(const LightBeam& beam, const float position[3]) {
+    std::array<float, 3> at;
+    for (int i = 0; i < 3; i++) {
+        const float* row = beam.toBeam[i];
+        at[i] = position[0] * row[0] + position[1] * row[1] + position[2] * row[2] + row[3];
+    }
+    return at;
+}
 static std::vector<PointLight> sShownPointShadows; // those that cast shadows in the last frame, as strong as these were
 static bool sPointShadows = true;
 
 constexpr float SHADOW_LIGHT_FADE = 0.3f;
 
+// Whether something moves in the beam, or close to it. The shadows of the room itself are painted into it, so without
+// such a thing it needs no shadow map.
+bool Interpreter::MovesInBeam(int number) const {
+    constexpr float MARGIN = 60.0f; // so that the shadow is there before Link steps into the light
+    const LightBeam& beam = sLightBeams[number];
+    return std::any_of(mLastMovingBounds.begin(), mLastMovingBounds.end(), [&](const Bounds& box) {
+        float middle[3];
+        for (int i = 0; i < 3; i++) {
+            middle[i] = (box.lo[i] + box.hi[i]) / 2.0f;
+        }
+        const std::array<float, 3> at = PlaceInBeam(beam, middle);
+        for (int i = 0; i < 3; i++) {
+            float size = 0.0f;
+            for (int j = 0; j < 3; j++) {
+                size += std::abs(beam.toBeam[i][j]) * ((box.hi[j] - box.lo[j]) / 2.0f + MARGIN);
+            }
+            if (at[i] + size < (i == 2 ? 0.0f : -1.0f) || at[i] - size > (i == 2 ? beam.length : 1.0f)) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
 // The brightest and nearest lights get shadows. They keep them until another one is clearly more important.
 void Interpreter::ChooseShadowLights(const float eye[3], float seconds) {
     std::vector<std::pair<float, const PointLight*>> best;
     for (const PointLight& light : sPointLights) {
-        if (!light.shadows || !sPointShadows) {
+        if (!light.shadows || !sPointShadows || (light.beam >= 0 && !MovesInBeam(light.beam))) {
             continue;
         }
-        const float distance =
-            std::hypot(light.position[0] - eye[0], light.position[1] - eye[1], light.position[2] - eye[2]);
+        float distance = std::hypot(light.position[0] - eye[0], light.position[1] - eye[1], light.position[2] - eye[2]);
+        if (light.beam >= 0) {
+            distance = 0.0f; // What matters is that somebody stands in it.
+        }
         float weight = std::max({ light.color[0], light.color[1], light.color[2] }) * light.reach / (200.0f + distance);
         if (std::any_of(mShadowLights.begin(), mShadowLights.end(), [&](const ShadowLight& shadows) {
                 return shadows.strength > 0.0f && shadows.id == light.id;
@@ -4758,6 +4817,14 @@ void Interpreter::PreparePointLights() {
         std::copy_n(sPointLights[i].position, 3, c.position[i]);
         c.position[i][3] = sPointLights[i].reach;
         std::copy_n(sPointLights[i].color, 3, c.color[i]);
+        c.color[i][3] = 16.0f * (float)(sPointLights[i].beam + 1);
+        sPointLights[i].number = 0;
+    }
+    for (size_t b = 0; b < sLightBeams.size(); b++) {
+        const LightBeam& beam = sLightBeams[b];
+        memcpy(c.beams[b], beam.toBeam, sizeof(beam.toBeam));
+        std::copy_n(beam.direction, 3, c.beams[b][3]);
+        c.beams[b][3][3] = (float)beam.shape;
     }
 
     std::vector<PointShadowMap> maps;
@@ -4767,7 +4834,8 @@ void Interpreter::PreparePointLights() {
             if (shadows.id != sPointLights[i].id) {
                 continue;
             }
-            c.color[i][3] = (float)(number + 1);
+            sPointLights[i].number = (int)number + 1;
+            c.color[i][3] += (float)(number + 1);
             // The reach of a flame flickers. The maps shouldn't be drawn again for that.
             if (sPointLights[i].reach > shadows.reach || sPointLights[i].reach < shadows.reach * 0.6f) {
                 shadows.reach = sPointLights[i].reach * 1.2f;
@@ -4843,11 +4911,21 @@ uint32_t Interpreter::AddPointShadowMaps(const ShadowLight& light, int first, st
     return moving;
 }
 
-// One bit per light that reaches something in these bounds
-uint32_t Interpreter::PointLightsReaching(const float lo[3], const float hi[3]) const {
+// One bit per light that reaches something in these bounds. room: it belongs to a room, and there the light of windows
+// is already painted on. So a beam only matters where something casts a shadow into it.
+uint32_t Interpreter::PointLightsReaching(const float lo[3], const float hi[3], bool room) const {
     uint32_t reaching = 0;
     for (size_t i = 0; i < sPointLights.size(); i++) {
         const PointLight& light = sPointLights[i];
+        if (light.beam >= 0) {
+            const LightBeam& beam = sLightBeams[light.beam];
+            bool apart = room && light.number == 0;
+            for (int j = 0; j < 3; j++) {
+                apart |= hi[j] < beam.lo[j] || lo[j] > beam.hi[j];
+            }
+            reaching |= apart ? 0 : 1u << i;
+            continue;
+        }
         float distance = 0.0f;
         for (int j = 0; j < 3; j++) {
             const float d = std::max({ lo[j] - light.position[j], light.position[j] - hi[j], 0.0f });
@@ -5076,7 +5154,7 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         if (shadows || mPointLights == PointLights::On) {
             float lo[3], hi[3];
             FillWorldMatrix(run, constants.world, lo, hi);
-            const uint32_t lights = mPointLights == PointLights::On ? PointLightsReaching(lo, hi) : 0;
+            const uint32_t lights = mPointLights == PointLights::On ? PointLightsReaching(lo, hi, true) : 0;
             constants.sunShadows[2] = (float)(lights & 0xFFFF);
             constants.sunShadows[3] = (float)(lights >> 16);
         }
@@ -7054,6 +7132,18 @@ extern "C" float gfx_sun_shadows_strength() {
 extern "C" float gfx_point_light_shadows_strength(const float position[3]) {
     float sum = 0.0f;
     for (const Fast::PointLight& light : Fast::sShownPointShadows) {
+        if (light.beam >= 0) {
+            if (light.beam < (int)Fast::sLightBeams.size()) {
+                const Fast::LightBeam& beam = Fast::sLightBeams[light.beam];
+                const std::array<float, 3> at = Fast::PlaceInBeam(beam, position);
+                const float edge = std::max(std::abs(at[0]), std::abs(at[1]));
+                if (at[2] > 0.0f && at[2] < beam.length * 1.1f) {
+                    sum += std::clamp((1.2f - edge) * 2.0f, 0.0f, 1.0f) *
+                           std::max({ light.color[0], light.color[1], light.color[2] });
+                }
+            }
+            continue;
+        }
         // The brightness falls off as in WithPointLights in shaders/directx/default.shader.hlsl.
         const float distance = std::hypot(position[0] - light.position[0], position[1] - light.position[1],
                                           position[2] - light.position[2]);
@@ -7071,6 +7161,7 @@ extern "C" float gfx_point_light_shadows_strength(const float position[3]) {
 // reaches, its colour (r, g, b), where 1 is about a torch, and a number above 0 that is its own as long as it exists,
 // negative while it may not cast shadows. At most 32 lights.
 extern "C" void gfx_set_point_lights(const float* values, size_t count) {
+    Fast::sLightBeams.clear();
     Fast::sPointLights.assign(std::min(count, (size_t)Fast::MAX_POINT_LIGHTS), {});
     for (Fast::PointLight& light : Fast::sPointLights) {
         std::copy_n(values, 3, light.position);
@@ -7079,6 +7170,69 @@ extern "C" void gfx_set_point_lights(const float* values, size_t count) {
         light.id = (int)std::abs(values[7]);
         light.shadows = values[7] > 0.0f;
         values += 8;
+    }
+}
+
+// Beams of light that come through windows, added to the lights that gfx_set_point_lights has just set: at most 12, and
+// at most 32 together with those. They light what moves. On rooms, where their light is painted, they only leave out
+// the shadows of what moves. Every beam has 18 values: the middle of the window (x, y, z), the way from there to its
+// side, the way from there to its top, the direction the light goes in, how far it goes, its colour (r, g, b), a number
+// like that of the other lights and never the same as one of them, and the LightBeamShape.
+extern "C" void gfx_set_light_beams(const float* values, size_t count) {
+    using namespace Fast;
+    constexpr size_t VALUES = 18;
+    for (; count != 0 && sLightBeams.size() < MAX_LIGHT_BEAMS && sPointLights.size() < MAX_POINT_LIGHTS;
+         count--, values += VALUES) {
+        const float *middle = values, *across = values + 3, *up = values + 6;
+        LightBeam beam;
+        const float size = std::hypot(values[9], values[10], values[11]);
+        for (int i = 0; i < 3; i++) {
+            beam.direction[i] = values[9 + i] / size;
+        }
+        beam.length = values[12];
+        beam.shape = (LightBeamShape)(int)values[17];
+
+        // Turn "place = middle + across * x + up * y + direction * z" round
+        const float* sides[3] = { across, up, beam.direction };
+        const auto cross = [](const float a[3], const float b[3], float out[3]) {
+            for (int i = 0; i < 3; i++) {
+                out[i] = a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3];
+            }
+        };
+        const auto dot = [](const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+        for (int i = 0; i < 3; i++) {
+            cross(sides[(i + 1) % 3], sides[(i + 2) % 3], beam.toBeam[i]);
+        }
+        const float volume = dot(sides[0], beam.toBeam[0]);
+        if (!(std::abs(volume) > 0.001f)) {
+            continue; // The light runs along the window.
+        }
+        for (float(&row)[4] : beam.toBeam) {
+            for (int i = 0; i < 3; i++) {
+                row[i] /= volume;
+            }
+            row[3] = -dot(row, middle);
+        }
+        for (int i = 0; i < 3; i++) {
+            const float half = (std::abs(across[i]) + std::abs(up[i])) * 1.1f;
+            const float end = middle[i] + beam.direction[i] * beam.length;
+            beam.lo[i] = std::min(middle[i], end) - half;
+            beam.hi[i] = std::max(middle[i], end) + half;
+        }
+
+        PointLight& light = sPointLights.emplace_back();
+        // The shadows are thrown from a place a little way into the room. In the window itself its frame, its sill or
+        // its glass would keep the light from everything.
+        const float inside = std::min(60.0f, beam.length * 0.25f);
+        for (int i = 0; i < 3; i++) {
+            light.position[i] = middle[i] + beam.direction[i] * inside;
+        }
+        light.reach = beam.length * 1.1f;
+        std::copy_n(values + 13, 3, light.color);
+        light.id = (int)std::abs(values[16]);
+        light.shadows = values[16] > 0.0f;
+        light.beam = (int)sLightBeams.size();
+        sLightBeams.push_back(beam);
     }
 }
 

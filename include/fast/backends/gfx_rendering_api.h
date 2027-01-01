@@ -113,16 +113,25 @@ constexpr int POINT_SHADOW_MAPS = MAX_SHADOW_LIGHTS * 6;
 constexpr float POINT_SHADOW_BORDER = 4.0f;
 // What is closer to the light than this casts no shadow. The depth is this / distance.
 constexpr float POINT_SHADOW_NEAR = 8.0f;
+// So many of them can be beams of light that come through a window.
+constexpr int MAX_LIGHT_BEAMS = 12;
 
 // The shaders read this as an array of float4, see point_lights in shaders/directx/default.shader.hlsl.
 struct PointLightConstants {
     float position[MAX_POINT_LIGHTS][4]; // in the world; w = how far the light reaches
-    float color[MAX_POINT_LIGHTS][4];    // about 1 for a torch; w = 1 + number in shadows, 0 = casts none
-    float eye[4];                        // where the camera is
+    // About 1 for a torch; w = 1 + number in shadows, 0 = casts none; plus 16 * (1 + number in beams) for a beam
+    float color[MAX_POINT_LIGHTS][4];
+    float eye[4]; // where the camera is
     // How much of the shadows shows, 0 to 1; which sides of the cube have moving things, as bits
     float shadows[MAX_SHADOW_LIGHTS][4];
+    // Where a place lies in the beam: across and up the window, -1 to 1, and the way from the window in world units,
+    // each as dot(float4(world, 1), beams[b][i]). Then the direction the light goes in, and the LightBeamShape
+    float beams[MAX_LIGHT_BEAMS][4][4];
 };
-static_assert(sizeof(PointLightConstants) == 69 * 4 * sizeof(float));
+static_assert(sizeof(PointLightConstants) == 117 * 4 * sizeof(float));
+
+// 3 is a round window of coloured glass with twelve petals.
+enum class LightBeamShape { Square = 0, Round = 1, PointedArch = 2, RoseWindow = 3 };
 
 // One side of the cube around a light. Side 0 looks along x, 1 against it, 2 and 3 are the same for y, 4 and 5 for z.
 struct PointShadowMap {

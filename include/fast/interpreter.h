@@ -648,7 +648,8 @@ class Interpreter {
 
     // Torches and other lights that shine on static runs
     void PreparePointLights();
-    uint32_t PointLightsReaching(const float lo[3], const float hi[3]) const;
+    uint32_t PointLightsReaching(const float lo[3], const float hi[3], bool room) const;
+    bool MovesInBeam(int beam) const;
     enum class PointLights { Unknown, Off, On } mPointLights = PointLights::Unknown; // for the current frame
     struct ShadowLight {
         int id; // as in gfx_set_point_lights

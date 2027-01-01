@@ -172,13 +172,14 @@ float SunVisibility(float3 world, float3 along_x, float3 along_y) { // the latte
 // Torches and other lights near this draw. The constants are PointLightConstants from gfx_rendering_api.h.
 @if(o_point_lights)
 cbuffer PointLightCB : register(b6) {
-    float4 point_lights[69];
+    float4 point_lights[117];
 }
 Texture2DArray<float> point_map : register(t8); // six for each light with shadows, see PointShadowMap
 Texture2DArray<float> moving_point_map : register(t9); // the same for what moves
 
-// How much of the light arrives, 0 to 1. from_light is the way from the light to the spot.
-float PointVisibility(uint number, float3 from_light, float3 flat_normal) {
+// How much of the light arrives, 0 to 1. from_light is the way from the light to the spot. only_moving leaves out the
+// shadows of the room.
+float PointVisibility(uint number, float3 from_light, float3 flat_normal, bool only_moving) {
     // Turned so that x is the direction this side of the cube looks in
     float3 size = abs(from_light);
     uint axis = size.x >= size.y && size.x >= size.z ? 0 : (size.y >= size.z ? 1 : 2);
@@ -215,7 +216,7 @@ float PointVisibility(uint number, float3 from_light, float3 flat_normal) {
     [loop] for (int y = 0; y < 4; y++) {
         float4 nearest;
         [unroll] for (int x = 0; x < 4; x++) {
-            nearest[x] = point_map.Load(int4(corner + int2(x, y), map, 0));
+            nearest[x] = only_moving ? 0.0 : point_map.Load(int4(corner + int2(x, y), map, 0));
             [branch] if (moving) {
                 float moves = moving_point_map.Load(int4(corner + int2(x, y), map, 0));
                 nearest[x] = max(nearest[x], moves * NEAR / (NEAR + static_mesh[47].x * moves)); // see movingShadows
@@ -227,6 +228,28 @@ float PointVisibility(uint number, float3 from_light, float3 flat_normal) {
     return sum / 36.0;
 }
 
+// The light of a window at this place in its beam (across and up the window, -1 to 1), 0 beside it. shape is a
+// LightBeamShape.
+float3 WindowLight(float2 at, uint shape) {
+    const float SOFT = 0.08;
+    float2 size = abs(at);
+    float edge = shape == 0 ? max(size.x, size.y) : length(at);
+    if (shape == 2) {
+        // The arch begins at a third of the height above the middle.
+        edge = max(size.y, size.x / max(sqrt(saturate((1.0 - at.y) / 0.67)), 0.1));
+    }
+    float3 light = 1.0 - smoothstep(1.0 - SOFT, 1.0 + SOFT, edge);
+    [branch] if (shape == 3) {
+        // Green, white and blue petals, narrower ones inside, and clear glass in the middle, as on the floor below it
+        float turn = frac(atan2(at.y, at.x) / 6.2831853) * 12.0;
+        float petal = edge < 0.6 ? turn * 2.0 : turn;
+        float3 colors[3] = { float3(0.55, 1.2, 0.89), float3(1.2, 1.25, 1.22), float3(0.68, 0.96, 1.3) };
+        float3 color = colors[uint(petal) % 3];
+        light *= edge < 0.3 ? float3(1.35, 1.45, 1.5) : color;
+    }
+    return light;
+}
+
 // The brightness of a surface with these lights, if it has the brightness shade without them: 1 shows a texture as it is,
 // 2 is about the most. What is painted black stays black: it hides the end of a passage. without_shadows is the same for a spot
 // where nothing stands in the way of these lights.
@@ -236,15 +259,43 @@ float3 WithPointLights(float3 world, float3 normal, float3 along_x, float3 along
     float3 to_eye = point_lights[64].xyz - world;
     float3 flat_normal = cross(along_x, along_y);
     flat_normal *= dot(flat_normal, to_eye) < 0.0 ? -1.0 : 1.0;
-    normal = dot(normal, normal) < 0.01 ? normalize(flat_normal) : normalize(normal);
+    bool lit = dot(normal, normal) >= 0.01; // by the game. Otherwise its colours are light that is painted on
+    bool moves = static_mesh[47].x > 0.0;
+    normal = lit ? normalize(normal) : normalize(flat_normal);
     normal *= dot(normal, flat_normal) < 0.0 ? -1.0 : 1.0;
     flat_normal = normalize(flat_normal);
 
     float3 sum = float3(0.0, 0.0, 0.0);
     float3 shadowed = float3(0.0, 0.0, 0.0);
+    float unblocked = 1.0; // how much of the painted light of windows is left where something stands in it
     uint which = uint(static_mesh[46].z) | uint(static_mesh[46].w) << 16;
     [loop] for (uint i = 0; which != 0; i++) {
-        [branch] if ((which & 1) != 0) {
+        uint number = uint(point_lights[32 + i].w) & 15;
+        uint beam = uint(point_lights[32 + i].w) >> 4;
+        [branch] if ((which & 1) != 0 && beam != 0) {
+            float4 row = float4(world, 1.0);
+            uint first = 69 + (beam - 1) * 4;
+            float way = dot(row, point_lights[first + 2]);
+            float3 light = WindowLight(float2(dot(row, point_lights[first]), dot(row, point_lights[first + 1])),
+                                       uint(point_lights[first + 3].w));
+            light *= way > 0.0 && way < point_lights[i].w ? 1.0 : 0.0;
+            [branch] if (max(light.r, max(light.g, light.b)) > 0.002) {
+                float direct = moves ? saturate((0.2 - dot(normal, point_lights[first + 3].xyz)) / 1.2) : 1.0;
+                float blocked = 0.0;
+                [branch] if (number != 0 && direct > 0.0) {
+                    blocked = 1.0 - PointVisibility(number - 1, world - point_lights[i].xyz, flat_normal, !moves);
+                    blocked *= 0.85 * point_lights[64 + number].x;
+                }
+                if (moves) {
+                    light *= point_lights[32 + i].rgb * direct;
+                    sum += light;
+                    shadowed += light * blocked;
+                } else {
+                    unblocked *= 1.0 - blocked * saturate(max(light.r, max(light.g, light.b)));
+                }
+            }
+        }
+        [branch] if ((which & 1) != 0 && beam == 0) {
             float3 to_light = point_lights[i].xyz - world;
             float d2 = dot(to_light, to_light);
             float x2 = d2 / (point_lights[i].w * point_lights[i].w);
@@ -255,26 +306,26 @@ float3 WithPointLights(float3 world, float3 normal, float3 along_x, float3 along
                 float towards = dot(normal, to_light) / sqrt(max(d2, 1.0) + static_mesh[47].y * static_mesh[47].y);
                 float direct = 0.9 * saturate((towards + 0.5) / 1.5);
                 float3 light = point_lights[32 + i].rgb * (edge * edge / (1.0 + 7.0 * x2));
-                [branch] if (point_lights[32 + i].w > 0.0) {
-                    uint number = uint(point_lights[32 + i].w) - 1;
-                    float soft = static_mesh[47].x > 0.0 ? 0.3 : 0.05; // characters are round
+                [branch] if (number != 0) {
+                    float soft = moves ? 0.3 : 0.05; // characters are round
                     float visible = smoothstep(-soft, soft, towards);
                     [branch] if (visible > 0.0) {
-                        visible *= PointVisibility(number, -to_light, flat_normal);
+                        visible *= PointVisibility(number - 1, -to_light, flat_normal, false);
                     }
                     // Some light comes back from the walls into the shadow.
-                    shadowed += light * (direct * 0.8 * point_lights[65 + number].x * (1.0 - visible));
+                    shadowed += light * (direct * 0.8 * point_lights[64 + number].x * (1.0 - visible));
                 }
                 sum += light * (0.1 + direct);
             }
         }
         which >>= 1;
     }
-    float painted = smoothstep(0.0, 0.04, max(shade.r, max(shade.g, shade.b)));
+    // A character in the dark is no passage.
+    float painted = moves && lit ? 1.0 : smoothstep(0.0, 0.04, max(shade.r, max(shade.g, shade.b)));
     // The same for all three colours, or white light on blue snow would come out yellow where the moon doesn't shine
     float room = max(2.0 - static_mesh[47].z - dot(shade, 1.0 / 3.0), 0.0);
     without_shadows = shade + room * (1.0 - exp(-0.5 * painted * sum));
-    return shade + room * (1.0 - exp(-0.5 * painted * (sum - shadowed)));
+    return (shade + room * (1.0 - exp(-0.5 * painted * (sum - shadowed)))) * unblocked;
 }
 @end
 
