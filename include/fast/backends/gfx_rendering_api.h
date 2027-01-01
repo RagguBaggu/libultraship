@@ -42,8 +42,8 @@ struct StaticMeshConstants {
     float texClamp[2][4];   // per texture: s, t
     float input[7][4];      // combiner inputs that are the same for the whole draw
     float inputShade[7][4]; // 1 where the input is the vertex colour instead
-    // 0 to 255; 1 + number of lights. Or 0 if the vertices carry colours instead of normals: then the first three say
-    // how much brighter dark colours get, 0 to 1.
+    // 0 to 255; 1 + number of lights. Or 0 if the vertices carry colours instead of normals: then the first says how
+    // much brighter dark colours get, 0 to 1, and the second how bright the painted light is, as a power of two.
     float ambient[4];
     float lightDir[MAX_STATIC_MESH_LIGHTS][4];   // in model space, scaled for normals from -128 to 127
     float lightColor[MAX_STATIC_MESH_LIGHTS][4]; // 0 to 255

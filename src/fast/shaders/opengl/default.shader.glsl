@@ -49,10 +49,13 @@
             }
             shade.rgb = min(shade.rgb, 255.0) / 255.0;
         } else {
-            // Brightens dark colours, but not black, see BrightenDarkColor
-            float largest = max(shade.r, max(shade.g, shade.b));
-            shade.rgb += uStatic[26].rgb * (1.0 - shade.rgb) * (0.5 + 0.5 * shade.rgb / max(largest, 0.001)) *
-                         smoothstep(0.0, 0.04, largest);
+            // The brightness of the scene, then more light for dark colours, but not for black, see AdjustPaintedLight
+            float painted = max(shade.r, max(shade.g, shade.b));
+            float level = exp2(uStatic[26].y * (1.0 - painted * painted));
+            shade.rgb = min(shade.rgb * level, 1.0);
+            float largest = min(painted * level, 1.0);
+            shade.rgb += uStatic[26].x * (1.0 - shade.rgb) * (0.5 + 0.5 * shade.rgb / max(largest, 0.001)) *
+                         smoothstep(0.0, 0.04, painted);
         }
         if (uStatic[5].z > 0.5) {
             float w = abs(gl_Position.w) < 0.001 ? 0.001 : gl_Position.w;

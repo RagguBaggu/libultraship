@@ -1758,13 +1758,18 @@ void Interpreter::UpdateLightCoeffs() {
 // How much brighter dark colours of rooms without lighting get, 0 to 1. Rooms with lighting get it from their ambient
 // light. What is painted black stays black: it hides the end of a passage.
 static float sAmbientBoost = 0.0f;
+// How bright the light painted on them is, as a power of two: 0 = as painted, -1 = half. The brightest spots, such as
+// windows, stay as they are.
+static float sSceneBrightness = 0.0f;
 
 // The same as in the static vertex shaders.
-static void BrightenDarkColor(RGBA& color) {
-    const float largest = std::max({ color.r, color.g, color.b }) / 255.0f;
-    const float t = std::min(largest / 0.04f, 1.0f);
+static void AdjustPaintedLight(RGBA& color) {
+    const float painted = std::max({ color.r, color.g, color.b }) / 255.0f;
+    const float t = std::min(painted / 0.04f, 1.0f);
+    const float level = std::exp2(sSceneBrightness * (1.0f - painted * painted));
+    const float largest = std::min(painted * level, 1.0f);
     for (uint8_t* c : { &color.r, &color.g, &color.b }) {
-        const float value = *c / 255.0f;
+        const float value = std::min(*c / 255.0f * level, 1.0f);
         const float hue = 0.5f + 0.5f * value / std::max(largest, 0.001f);
         *c = (uint8_t)std::lround((value + sAmbientBoost * (1.0f - value) * hue * t * t * (3.0f - 2.0f * t)) * 255.0f);
     }
@@ -1977,8 +1982,9 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.r = v->cn[0];
             d->color.g = v->cn[1];
             d->color.b = v->cn[2];
-            if (sAmbientBoost > 0.0f && (mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0) {
-                BrightenDarkColor(d->color);
+            if ((sAmbientBoost > 0.0f || sSceneBrightness != 0.0f) &&
+                (mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0) {
+                AdjustPaintedLight(d->color);
             }
         }
 
@@ -4385,7 +4391,8 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
             set_color(c.lightColor[j], mRsp->current_lights[j]);
         }
     } else {
-        c.ambient[0] = c.ambient[1] = c.ambient[2] = sAmbientBoost;
+        c.ambient[0] = sAmbientBoost;
+        c.ambient[1] = sSceneBrightness;
     }
 
     // Inputs of the colour combiner: the shader works out input + inputShade * shade. An input is either the same for
@@ -7030,6 +7037,11 @@ extern "C" void gfx_set_point_light_shadows(bool on) {
 // How much brighter the dark parts of rooms without lighting get, 0 (not at all) to 1.
 extern "C" void gfx_set_ambient_boost(float level) {
     Fast::sAmbientBoost = std::clamp(level, 0.0f, 1.0f);
+}
+
+// How bright the light is that is painted on rooms without lighting, 1 = as painted.
+extern "C" void gfx_set_scene_brightness(float level) {
+    Fast::sSceneBrightness = std::log2(std::clamp(level, 0.05f, 2.0f));
 }
 
 // What the graphics card needs for a frame and, as part of that, for the shadow maps, in milliseconds. 0 = unknown
