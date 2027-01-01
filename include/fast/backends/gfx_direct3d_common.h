@@ -15,6 +15,7 @@
 #include <vector>
 #include "gfx_rendering_api.h"
 #include "../BackgroundWorkers.h"
+#include "gfx_direct3d11_floor_fog.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
 
@@ -166,7 +167,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     bool SupportsSunShadows() override;
     bool SupportsPointLights() override;
     void SetPointLights(const PointLightConstants& constants) override;
-    void GetGpuTimes(float& frame, float& shadow_maps) override;
+    bool SupportsFloorFog() override;
+    void DrawFloorFog(const FloorFogDraw& draw) override;
+    void GetGpuTimes(float& frame, float& shadow_maps, float& floor_fog) override;
     void DrawShadowMaps(const ShadowConstants& constants,
                         const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
                         const MovingShadowCasters& moving) override;
@@ -288,12 +291,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     // Measures how long the graphics card needs. The answers arrive some frames later.
     struct {
         struct {
-            Microsoft::WRL::ComPtr<ID3D11Query> clock, start, end, shadows_start, shadows_end;
-            bool pending = false, shadows = false;
+            Microsoft::WRL::ComPtr<ID3D11Query> clock, start, end, shadows_start, shadows_end, fog_start, fog_end;
+            bool pending = false, shadows = false, fog = false;
         } frames[4];
         int current = 0;
         bool running = false;
-        float frame_ms = 0.0f, shadows_ms = 0.0f; // smoothed
+        float frame_ms = 0.0f, shadows_ms = 0.0f, fog_ms = 0.0f; // smoothed
     } mGpuTimer;
     void StartGpuTimer();
     void StopGpuTimer();
@@ -351,6 +354,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
     uint32_t mReadbackStagingW = 0;
     uint32_t mReadbackStagingH = 0;
+
+    std::unique_ptr<FloorFogD3D11> mFloorFog; // made when first needed
 
     // The last member, so that they stop before anything they use is gone
     BackgroundWorkers mShaderWorkers{ 4,

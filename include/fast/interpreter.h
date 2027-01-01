@@ -584,6 +584,7 @@ class Interpreter {
     // Draws the run of static geometry that starts at *cmd and moves *cmd past it. Returns false, with nothing done,
     // if the run has to go through GfxSpVertex and GfxSpTri1.
     bool DrawStaticRun(F3DGfx** cmd);
+    void DrawFloorFog(size_t area);
     // For comparing both ways. Games switch it per draw with G_EX_STATIC_GEOMETRY instead.
     void SetStaticGeometryEnabled(bool enabled);
     size_t StaticRunCount() const {
@@ -648,6 +649,7 @@ class Interpreter {
 
     // Torches and other lights that shine on static runs
     void PreparePointLights();
+    void ApplyViewportAndScissor();
     uint32_t PointLightsReaching(const float lo[3], const float hi[3], bool room) const;
     bool MovesInBeam(int beam) const;
     enum class PointLights { Unknown, Off, On } mPointLights = PointLights::Unknown; // for the current frame

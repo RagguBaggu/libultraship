@@ -8,6 +8,7 @@
 #include <set>
 #include <vector>
 #include "imconfig.h"
+#include "fast/floor_fog.h"
 
 namespace Fast {
 struct ShaderProgram;
@@ -282,9 +283,17 @@ class GfxRenderingAPI {
     // Shadow maps for the point lights
     virtual void DrawPointShadowMaps(const std::vector<PointShadowMap>& maps, const MovingShadowCasters& moving) {
     }
-    // What the graphics card needs for a frame and, as part of that, for the shadow maps, in milliseconds. 0 = unknown
-    virtual void GetGpuTimes(float& frame, float& shadow_maps) {
-        frame = shadow_maps = 0.0f;
+    virtual bool SupportsFloorFog() {
+        return false;
+    }
+    // Draws the fog before everything that is in the picture so far, in the current viewport and scissor. The drawing
+    // state is the same afterwards.
+    virtual void DrawFloorFog(const FloorFogDraw& draw) {
+    }
+    // What the graphics card needs for a frame and, as part of that, for the shadow maps and the fog on floors, in
+    // milliseconds. 0 = unknown
+    virtual void GetGpuTimes(float& frame, float& shadow_maps, float& floor_fog) {
+        frame = shadow_maps = floor_fog = 0.0f;
     }
     virtual void Init() = 0;
     virtual void OnResize() = 0;

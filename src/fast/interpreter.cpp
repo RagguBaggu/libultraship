@@ -2085,6 +2085,23 @@ static bool BlendsIntoPicture(uint32_t mode) {
            AddsToPicture(mode);
 }
 
+void Interpreter::ApplyViewportAndScissor() {
+    if (!mRdp->viewport_or_scissor_changed) {
+        return;
+    }
+    if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
+        Flush();
+        mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
+        mRenderingState.viewport = mRdp->viewport;
+    }
+    if (memcmp(&mRdp->scissor, &mRenderingState.scissor, sizeof(mRdp->scissor)) != 0) {
+        Flush();
+        mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
+        mRenderingState.scissor = mRdp->scissor;
+    }
+    mRdp->viewport_or_scissor_changed = false;
+}
+
 // Works out everything a triangle needs from the RDP and RSP state, and passes changes on to the backend: depth, decal
 // mode, viewport, scissor, textures, samplers, shader and blending. This used to be the first part of GfxSpTri1 and ran
 // for every triangle. Now it runs once after the state may have changed (see gfx_step).
@@ -2110,19 +2127,7 @@ void Interpreter::PrepareTriState(bool is_rect) {
         mRenderingState.decal_mode = zmode_decal;
     }
 
-    if (mRdp->viewport_or_scissor_changed) {
-        if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
-            Flush();
-            mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
-            mRenderingState.viewport = mRdp->viewport;
-        }
-        if (memcmp(&mRdp->scissor, &mRenderingState.scissor, sizeof(mRdp->scissor)) != 0) {
-            Flush();
-            mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
-            mRenderingState.scissor = mRdp->scissor;
-        }
-        mRdp->viewport_or_scissor_changed = false;
-    }
+    ApplyViewportAndScissor();
 
     uint64_t cc_id = mRdp->combine_mode;
     uint64_t cc_options = 0;
@@ -4936,6 +4941,85 @@ uint32_t Interpreter::PointLightsReaching(const float lo[3], const float hi[3], 
     return reaching;
 }
 
+// ---- Fog on the floor ---------------------------------------------------------------------------------------------
+
+// How much brighter the fog is than such light on a floor of middle grey, and how much of a lamp's light stays in it
+constexpr float FLOOR_FOG_BRIGHTNESS = 0.78f;
+constexpr float FLOOR_FOG_LAMP_LIGHT = 0.12f;
+
+static struct {
+    FloorFogArea areas[FLOOR_FOG_AREAS];
+    FloorFogGround grounds[FLOOR_FOG_AREAS];
+    double seconds;
+    float here[2];
+    std::vector<FloorFogBody> bodies;
+} sFloorFog;
+
+void Interpreter::DrawFloorFog(size_t area) {
+    if (area >= FLOOR_FOG_AREAS || sFloorFog.grounds[area].cells.empty() || mFbActive || !mRapi->SupportsFloorFog()) {
+        return;
+    }
+    // The game keeps the view in the projection matrix. The camera is the one point with x, y and w = 0.
+    float inverse[4][4];
+    if (!InvertMatrix(mRsp->P_matrix, inverse) || inverse[2][3] == 0.0f) {
+        return;
+    }
+    const FloorFogArea& fog = sFloorFog.areas[area];
+    FloorFogDraw draw{ (int)area, &fog, &sFloorFog.grounds[area] };
+    const float aspect = AdjXForAspectRatio(1.0f);
+    for (int i = 0; i < 4; i++) { // The depth in the picture goes from 0 to 1.
+        draw.toWorld[i][0] = inverse[0][i] / aspect;
+        draw.toWorld[i][1] = inverse[1][i];
+        draw.toWorld[i][2] = 2.0f * inverse[2][i];
+        draw.toWorld[i][3] = inverse[3][i] - inverse[2][i];
+    }
+    for (int i = 0; i < 3; i++) {
+        draw.eye[i] = inverse[2][i] / inverse[2][3];
+    }
+    // As bright as a white floor with the light that rooms usually have painted on them
+    RGBA painted = { 128, 128, 128, 255 };
+    AdjustPaintedLight(painted, true);
+    for (int i = 0; i < 3; i++) {
+        draw.light[i] = fog.light[i] * painted.r / 255.0f * FLOOR_FOG_BRIGHTNESS;
+    }
+
+    // The lamps that matter most here. The light of windows isn't one of them.
+    std::vector<std::pair<float, const PointLight*>> lamps;
+    for (const PointLight& light : sPointLights) {
+        const float x = std::max({ fog.x - light.position[0], light.position[0] - fog.x - fog.width, 0.0f });
+        const float y =
+            std::max({ fog.lowest - light.position[1], light.position[1] - fog.highest - fog.height, 0.0f });
+        const float z = std::max({ fog.z - light.position[2], light.position[2] - fog.z - fog.depth, 0.0f });
+        if (light.beam < 0 && std::hypot(x, y, z) < light.reach) {
+            const float distance = std::hypot(light.position[0] - draw.eye[0], light.position[1] - draw.eye[1],
+                                              light.position[2] - draw.eye[2]);
+            const float brightness = std::max({ light.color[0], light.color[1], light.color[2] });
+            lamps.emplace_back(brightness * light.reach / (distance + 200.0f), &light);
+        }
+    }
+    draw.numLamps = (int)std::min(lamps.size(), (size_t)FLOOR_FOG_LAMPS);
+    std::partial_sort(lamps.begin(), lamps.begin() + draw.numLamps, lamps.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (int i = 0; i < draw.numLamps; i++) {
+        const PointLight& light = *lamps[i].second;
+        std::copy_n(light.position, 3, draw.lamps[i]);
+        draw.lamps[i][3] = light.reach;
+        // Paler than the lamp, or cold fog looks like dust by a torch
+        const float white = (light.color[0] + light.color[1] + light.color[2]) / 3.0f;
+        constexpr float COLD[3] = { 0.85f, 1.0f, 1.15f };
+        for (int j = 0; j < 3; j++) {
+            draw.lampColors[i][j] = (light.color[j] + white * COLD[j]) * 0.5f * FLOOR_FOG_LAMP_LIGHT;
+        }
+    }
+
+    draw.seconds = sFloorFog.seconds;
+    std::copy_n(sFloorFog.here, 2, draw.here);
+    draw.bodies = &sFloorFog.bodies;
+    Flush();
+    ApplyViewportAndScissor();
+    mRapi->DrawFloorFog(draw);
+}
+
 // The triangle state has to be prepared.
 void Interpreter::RecordShadowCaster(const StaticRun& run, bool sun) {
     const uint32_t mode = mRdp->other_mode_l;
@@ -5688,6 +5772,11 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
     return false;
 }
 
+bool gfx_floor_fog_handler_custom(F3DGfx** cmd0) {
+    mInstance.lock()->DrawFloorFog((*cmd0)->words.w1);
+    return false;
+}
+
 bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = *cmd0;
@@ -6257,6 +6346,7 @@ static constexpr UcodeHandler otrHandlers = {
     { OTR_G_IMAGERECT, { "G_IMAGERECT", gfx_image_rect_handler_custom } }, // G_IMAGERECT (0x3c)
     { OTR_G_DL_INDEX, { "G_DL_INDEX", gfx_dl_index_handler } },            // G_DL_INDEX (0x3d)
     { OTR_G_READFB, { "G_READFB", gfx_read_fb_handler_custom } },          // G_READFB (0x3e)
+    { OTR_G_FLOOR_FOG, { "G_FLOOR_FOG", gfx_floor_fog_handler_custom } },  // G_FLOOR_FOG (0x4d)
     { OTR_G_REGBLENDEDTEX,
       { "G_REGBLENDEDTEX", gfx_register_blended_texture_handler_custom } },         // G_REGBLENDEDTEX (0x3f)
     { OTR_G_SETINTENSITY, { "G_SETINTENSITY", gfx_set_intensity_handler_custom } }, // G_SETINTENSITY (0x40)
@@ -7260,12 +7350,32 @@ extern "C" void gfx_part_end(const char* part, const char* name, double start) {
     Fast::NoteGamePart(part, name, (float)(gfx_part_start() - start));
 }
 
-// What the graphics card needs for a frame and, as part of that, for the shadow maps, in milliseconds. 0 = unknown
-extern "C" void gfx_get_gpu_times(float* frame, float* shadow_maps) {
-    *frame = *shadow_maps = 0.0f;
+// What the graphics card needs for a frame and, as part of that, for the shadow maps and for fog on floors, in
+// milliseconds. 0 = unknown
+extern "C" void gfx_get_gpu_times(float* frame, float* shadow_maps, float* floor_fog) {
+    *frame = *shadow_maps = *floor_fog = 0.0f;
     if (auto instance = Fast::mInstance.lock(); instance != nullptr && instance->mRapi != nullptr) {
-        instance->mRapi->GetGpuTimes(*frame, *shadow_maps);
+        instance->mRapi->GetGpuTimes(*frame, *shadow_maps, *floor_fog);
     }
+}
+
+// See floor_fog.h
+extern "C" void gfx_floor_fog_set_ground(int32_t area, const float (*cells)[2]) {
+    Fast::FloorFogGround& ground = Fast::sFloorFog.grounds[area];
+    ground.cells.resize(FLOOR_FOG_CELLS * FLOOR_FOG_CELLS);
+    memcpy(ground.cells.data(), cells, ground.cells.size() * sizeof(ground.cells[0]));
+    ground.version++;
+}
+
+extern "C" void gfx_floor_fog_set_area(int32_t area, const FloorFogArea* fog) {
+    Fast::sFloorFog.areas[area] = *fog;
+}
+
+extern "C" void gfx_floor_fog_stir(double seconds, float x, float z, const FloorFogBody* bodies, size_t count) {
+    Fast::sFloorFog.seconds = seconds;
+    Fast::sFloorFog.here[0] = x;
+    Fast::sFloorFog.here[1] = z;
+    Fast::sFloorFog.bodies.assign(bodies, bodies + count);
 }
 
 extern "C" void gfx_shader_cache_clear() {

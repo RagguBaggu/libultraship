@@ -55,6 +55,8 @@ using namespace Microsoft::WRL; // For ComPtr
 
 namespace Fast {
 
+std::optional<std::string> dx_include_fs(const std::string& path);
+
 GfxRenderingAPIDX11::~GfxRenderingAPIDX11() {
 }
 
@@ -1631,6 +1633,8 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             FAILED(mDevice->CreateQuery(&time, frame.end.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&time, frame.shadows_start.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&time, frame.shadows_end.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.fog_start.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.fog_end.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&clock, frame.clock.GetAddressOf()))) {
             return;
         }
@@ -1640,11 +1644,13 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             return mContext->GetData(query, data, size, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
         };
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock;
-        UINT64 start, end, shadows_start = 0, shadows_end = 0;
+        UINT64 start, end, shadows_start = 0, shadows_end = 0, fog_start = 0, fog_end = 0;
         if (!read(frame.clock.Get(), &clock, sizeof(clock)) || !read(frame.start.Get(), &start, sizeof(start)) ||
             !read(frame.end.Get(), &end, sizeof(end)) ||
             (frame.shadows && (!read(frame.shadows_start.Get(), &shadows_start, sizeof(shadows_start)) ||
-                               !read(frame.shadows_end.Get(), &shadows_end, sizeof(shadows_end))))) {
+                               !read(frame.shadows_end.Get(), &shadows_end, sizeof(shadows_end)))) ||
+            (frame.fog && (!read(frame.fog_start.Get(), &fog_start, sizeof(fog_start)) ||
+                           !read(frame.fog_end.Get(), &fog_end, sizeof(fog_end))))) {
             return; // not known yet, so this frame isn't measured
         }
         frame.pending = false;
@@ -1652,11 +1658,12 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             const float to_ms = 1000.0f / (float)clock.Frequency;
             mGpuTimer.frame_ms += ((float)(end - start) * to_ms - mGpuTimer.frame_ms) * 0.03f;
             mGpuTimer.shadows_ms += ((float)(shadows_end - shadows_start) * to_ms - mGpuTimer.shadows_ms) * 0.03f;
+            mGpuTimer.fog_ms += ((float)(fog_end - fog_start) * to_ms - mGpuTimer.fog_ms) * 0.03f;
         }
     }
     mContext->Begin(frame.clock.Get());
     mContext->End(frame.start.Get());
-    frame.shadows = false;
+    frame.shadows = frame.fog = false;
     mGpuTimer.running = true;
 }
 
@@ -1672,9 +1679,65 @@ void GfxRenderingAPIDX11::StopGpuTimer() {
     mGpuTimer.running = false;
 }
 
-void GfxRenderingAPIDX11::GetGpuTimes(float& frame, float& shadow_maps) {
+void GfxRenderingAPIDX11::GetGpuTimes(float& frame, float& shadow_maps, float& floor_fog) {
     frame = mGpuTimer.frame_ms;
     shadow_maps = mGpuTimer.shadows_ms;
+    floor_fog = mGpuTimer.fog_ms;
+}
+
+bool GfxRenderingAPIDX11::SupportsFloorFog() {
+    return mFeatureLevel >= D3D_FEATURE_LEVEL_11_0;
+}
+
+void GfxRenderingAPIDX11::DrawFloorFog(const FloorFogDraw& draw) {
+    const FramebufferDX11& fb = mFrameBuffers[mCurrentFramebuffer];
+    if (fb.depth_stencil_srv == nullptr || mRasterizerState == nullptr) {
+        return;
+    }
+    if (mFloorFog == nullptr) {
+        const std::optional<std::string> source = dx_include_fs("shaders/directx/floor_fog.shader.hlsl");
+        if (!source.has_value()) {
+            SPDLOG_ERROR("No fog on floors: its shader is missing. Does soh.o2r belong to this version of the game?");
+        }
+        mFloorFog = std::make_unique<FloorFogD3D11>(
+            mDevice.Get(), mContext.Get(), source.value_or(""),
+            [this](const std::string& source, const char* entry, const char* target) {
+                return CompileShader(source, entry, target);
+            },
+            mShaderWorkers);
+    }
+
+    auto& timer = mGpuTimer.frames[mGpuTimer.current];
+    const bool timed = mGpuTimer.running && !timer.fog; // the first of several
+    if (timed) {
+        mContext->End(timer.fog_start.Get());
+    }
+    UINT num_viewports = 1;
+    D3D11_VIEWPORT viewport;
+    mContext->RSGetViewports(&num_viewports, &viewport);
+    const TextureData& texture = mTextures[fb.texture_id];
+    mFloorFog->Draw(draw, { fb.render_target_view.Get(), fb.depth_stencil_srv.Get(), texture.width, texture.height,
+                            fb.msaa_level, viewport, mRasterizerState.Get() });
+
+    mContext->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(),
+                                 fb.has_depth_buffer ? fb.depth_stencil_view.Get() : nullptr);
+    mContext->RSSetViewports(1, &viewport);
+    mContext->RSSetState(mRasterizerState.Get());
+    mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
+    mContext->OMSetBlendState(mLastBlendState.Get(), 0, 0xFFFFFFFF);
+    mContext->PSSetConstantBuffers(0, 1, mPerFrameCb.GetAddressOf());
+    // The next draw sets these again, even if they are the ones it had
+    mLastShaderProgram = nullptr;
+    mLastVertexBufferStride = 0;
+    mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        mLastResourceViews[i] = nullptr;
+        mLastSamplerStates[i] = nullptr;
+    }
+    if (timed) {
+        mContext->End(timer.fog_end.Get());
+        timer.fog = true;
+    }
 }
 
 void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
