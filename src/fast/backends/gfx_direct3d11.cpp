@@ -1009,6 +1009,11 @@ void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int ki
         return;
     }
     auto result = ExtraShadersD3D11::Ready;
+    // 4.0 only allows 16 values for each corner. Some materials have more, together with those for the light. And it
+    // can't compare with one of several shadow maps.
+    const bool newer = mFeatureLevel >= D3D_FEATURE_LEVEL_10_1;
+    const char* vertex_version = newer ? "vs_4_1" : "vs_4_0";
+    const char* pixel_version = newer ? "ps_4_1" : "ps_4_0";
     try {
         if (kind == ShaderProgramD3D11::GROUND) {
             shaders.vertex_code = CompileShader(shaders.source, "VSGround", "vs_4_1");
@@ -1023,7 +1028,7 @@ void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int ki
             return;
         }
         if ((kind & ShaderProgramD3D11::WATER) != 0) {
-            const ComPtr<ID3DBlob> code = CompileShader(shaders.source, "PSMain", "ps_4_0");
+            const ComPtr<ID3DBlob> code = CompileShader(shaders.source, "PSMain", pixel_version);
             ThrowIfFailed(mDevice->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
                                                      shaders.pixel.GetAddressOf()));
             shaders.state = result;
@@ -1031,14 +1036,12 @@ void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int ki
             return;
         }
         const char* entry = (kind & ShaderProgramD3D11::TRIANGLES) != 0 ? "VSMain" : "VSStatic";
-        // 4.0 only allows 16 values for each corner. Some materials have more, together with those for the light.
-        const char* version = mFeatureLevel >= D3D_FEATURE_LEVEL_10_1 ? "vs_4_1" : "vs_4_0";
-        shaders.vertex_code = CompileShader(shaders.source, entry, version);
+        shaders.vertex_code = CompileShader(shaders.source, entry, vertex_version);
         ThrowIfFailed(mDevice->CreateVertexShader(shaders.vertex_code->GetBufferPointer(),
                                                   shaders.vertex_code->GetBufferSize(), nullptr,
                                                   shaders.vertex.GetAddressOf()));
         if (kind != 0 && (kind & ShaderProgramD3D11::MIRROR) == 0) {
-            const ComPtr<ID3DBlob> pixel_code = CompileShader(shaders.source, "PSMain", "ps_4_0");
+            const ComPtr<ID3DBlob> pixel_code = CompileShader(shaders.source, "PSMain", pixel_version);
             ThrowIfFailed(mDevice->CreatePixelShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(),
                                                      nullptr, shaders.pixel.GetAddressOf()));
         }
@@ -1266,7 +1269,7 @@ void GfxRenderingAPIDX11::DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_
 }
 
 bool GfxRenderingAPIDX11::SupportsSunShadows() {
-    return SupportsStaticMeshes();
+    return SupportsStaticMeshes() && mFeatureLevel >= D3D_FEATURE_LEVEL_10_1; // see CompileExtraShaders
 }
 
 bool GfxRenderingAPIDX11::SupportsPointLights() {
@@ -1352,6 +1355,14 @@ void GfxRenderingAPIDX11::CreateShadowResources() {
     ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_desc, mShadows.depth.GetAddressOf()));
     depth_desc.DepthFunc = D3D11_COMPARISON_GREATER;
     ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_desc, mPointShadows.depth.GetAddressOf()));
+
+    D3D11_SAMPLER_DESC sampler_desc;
+    ZeroMemory(&sampler_desc, sizeof(sampler_desc));
+    sampler_desc.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_desc.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+    sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
+    ThrowIfFailed(mDevice->CreateSamplerState(&sampler_desc, mShadows.sampler.GetAddressOf()));
 
     D3D11_BUFFER_DESC buffer_desc;
     ZeroMemory(&buffer_desc, sizeof(buffer_desc));
@@ -1621,6 +1632,7 @@ void GfxRenderingAPIDX11::EndShadowMaps() {
     ID3D11ShaderResourceView* maps[4] = { mShadows.maps.Get(), mShadows.moving_maps.Get(), mPointShadows.maps.Get(),
                                           mPointShadows.moving_maps.Get() };
     mContext->PSSetShaderResources(6, 4, maps);
+    mContext->PSSetSamplers(6, 1, mShadows.sampler.GetAddressOf());
     mLastShaderProgram = nullptr;
     mLastVertexBufferStride = 0;
     mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;

@@ -96,13 +96,16 @@ cbuffer SunShadowCB : register(b5) {
 }
 Texture2DArray<float> sun_map : register(t6);
 Texture2DArray<float> moving_sun_map : register(t7); // the same for what moves, only in the first three maps
+SamplerComparisonState sun_sampler : register(s6);   // compares four texels and mixes the results
 
-float SunDepth(int2 texel, uint map, bool moving, float closer) {
-    float depth = sun_map.Load(int4(texel, map, 0));
+// How much light passes at a spot in a map, 0 to 1. Its place is counted in texels.
+float SunPasses(float2 texel, float depth, uint map, bool moving, float closer) {
+    float3 at = float3(texel / sun_shadows[12].w, map);
+    float lit = sun_map.SampleCmpLevelZero(sun_sampler, at, depth);
     [branch] if (moving) {
-        depth = min(depth, moving_sun_map.Load(int4(texel, map, 0)) + closer);
+        lit *= moving_sun_map.SampleCmpLevelZero(sun_sampler, at, depth - closer);
     }
-    return depth;
+    return lit;
 }
 
 // How much of the light arrives, 0 to 1. A further map takes over softly near the edge of the one before.
@@ -123,43 +126,22 @@ float SunVisibility(float3 world, float3 along_x, float3 along_y) { // the latte
         float2 edge = min(at.xy, 1.0 - at.xy);
         float weight = left * saturate((min(edge.x, edge.y) - 0.005) * 12.0);
         [branch] if (weight > 0.0) {
-            // The size of this pixel in texels decides how to smooth the edge of the shadow.
             float size = sun_shadows[12].w;
             float2 step_x = float2(dot(along_x, row_x.xyz), dot(along_x, row_y.xyz)) * size;
             float2 step_y = float2(dot(along_y, row_x.xyz), dot(along_y, row_y.xyz)) * size;
-            float fine = saturate(sqrt(max(dot(step_x, step_x), dot(step_y, step_y))) * 4.0 - 4.0);
+            // How the depth changes from texel to texel on this surface
+            float3 facing = float3(dot(normal, row_x.xyz) / dot(row_x.xyz, row_x.xyz), dot(normal, row_y.xyz) / dot(row_y.xyz, row_y.xyz), dot(normal, row_z.xyz) / dot(row_z.xyz, row_z.xyz));
+            float2 deeper = facing.xy / min(facing.z, -0.1 * length(facing)) / -size;
             float4 part = sun_shadows[14 + min(c, 2)];
             bool moving = c < 3 && all(at.xy > part.xy) && all(at.xy < part.zw);
             float closer = -dot(to_light, row_z.xyz) * static_mesh[47].x;
-            float2 texel = at.xy * size;
+            // 16 spots spread over this pixel and half of each neighbour, or the edge of the shadow would be jagged, and
+            // over a few texels, or these would show. No two spots share a row or a column.
             float lit = 0.0;
-            [branch] if (fine < 1.0) {
-                // Texels larger than pixels: 4 by 4 of them with the weights of a cubic B-spline, which hides them.
-                float2 f = frac(texel - 0.5);
-                float2 g = 1.0 - f;
-                float4 wx = float4(g.x * g.x * g.x, 4.0 - 3.0 * f.x * f.x * (1.0 + g.x), 4.0 - 3.0 * g.x * g.x * (1.0 + f.x), f.x * f.x * f.x);
-                float4 wy = float4(g.y * g.y * g.y, 4.0 - 3.0 * f.y * f.y * (1.0 + g.y), 4.0 - 3.0 * g.y * g.y * (1.0 + f.y), f.y * f.y * f.y);
-                float sum = 0.0;
-                [loop] for (int y = 0; y < 4; y++) {
-                    float4 depth;
-                    [unroll] for (int x = 0; x < 4; x++) {
-                        depth[x] = SunDepth(int2(floor(texel - 0.5)) + int2(x - 1, y - 1), c, moving, closer);
-                    }
-                    sum += wy[y] * dot(wx, step(at.z, depth));
-                }
-                lit += (1.0 - fine) * sum / 36.0;
-            }
-            [branch] if (fine > 0.0) {
-                // Pixels larger than texels: 16 spots spread over this pixel and half of each neighbour, or its edge
-                // would be jagged. No two spots share a row or a column. The depth follows the slope of the surface.
-                float2 deeper = float2(dot(along_x, row_z.xyz), dot(along_y, row_z.xyz));
-                float sum = 0.0;
-                [loop] for (int i = 0; i < 16; i++) {
-                    float2 spot = (float2(i, i * 3 % 16) - 7.5) / 8.0;
-                    float2 there = texel + step_x * spot.x + step_y * spot.y;
-                    sum += step(at.z + dot(deeper, spot), SunDepth(int2(floor(there)), c, moving, closer));
-                }
-                lit += fine * sum / 16.0;
+            [loop] for (int i = 0; i < 16; i++) {
+                float2 spot = (float2(i, i * 3 % 16) - 7.5) / 8.0;
+                float2 away = step_x * spot.x + step_y * spot.y + spot.yx * 2.0;
+                lit += SunPasses(at.xy * size + away, min(at.z + dot(deeper, away), 1.0), c, moving, closer) / 16.0;
             }
             visible += weight * lit;
         }

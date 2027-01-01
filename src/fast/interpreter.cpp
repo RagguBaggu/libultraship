@@ -40,6 +40,7 @@
 #include "fast/interpreter.h"
 #include "fast/game_parts.h"
 #include "fast/painted_light.h"
+#include "fast/sun_direction.h"
 #include "fast/BackgroundWorkers.h"
 #include "fast/resource/type/DisplayList.h"
 #include "fast/lus_gbi.h"
@@ -1744,6 +1745,28 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
     }
 }
 
+static float Dot(const float a[3], const float b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static float sSunDirection[3]; // see gfx_set_sun_direction
+static bool sKnowsSunDirection = false;
+
+// The direction of a light, more exact than the game says it if it is the sun or the moon. Its length is 1 then.
+static void GetLightDirection(const F3DLight_t& light, float direction[3]) {
+    // 4 degrees: the game rounds, and while the Sun's Song plays the sun moves by 2 degrees between two of its ticks.
+    constexpr float SAME = 0.9976f;
+    for (int i = 0; i < 3; i++) {
+        direction[i] = light.dir[i] / 127.0f;
+    }
+    const float along = Dot(direction, sSunDirection);
+    if (sKnowsSunDirection && std::abs(along) > SAME * std::sqrt(Dot(direction, direction))) {
+        for (int i = 0; i < 3; i++) {
+            direction[i] = along < 0.0f ? -sSunDirection[i] : sSunDirection[i];
+        }
+    }
+}
+
 // Turns the lights into model space, if they or the matrix changed since the last time.
 // Turns the directions of the lights into model space after the lights or the matrix have changed.
 void Interpreter::UpdateLightCoeffs() {
@@ -1751,7 +1774,11 @@ void Interpreter::UpdateLightCoeffs() {
         return;
     }
     for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
-        CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
+        float direction[3];
+        GetLightDirection(mRsp->current_lights[i].l, direction);
+        TransposedMatrixMul(mRsp->current_lights_coeffs[i], direction,
+                            mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1]);
+        NormalizeVector(mRsp->current_lights_coeffs[i]);
     }
     /*static const Light_t lookat_x = {{0, 0, 0}, 0, {0, 0, 0}, 0, {127, 0, 0}, 0};
     static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};*/
@@ -4521,10 +4548,18 @@ bool Interpreter::CanLightStaticRuns() const {
 // ---- Shadows of the sun or moon ----------------------------------------------------------------------------------
 
 constexpr float SHADOW_DISTANCE[SHADOW_CASCADES] = { 400.0f, 1300.0f, 4000.0f, 12000.0f }; // how far each map reaches
-constexpr int SHADOW_MAP_STEP = 256;                                                       // texels
+constexpr int SHADOW_MAP_STEP = 256; // texels that a map is larger than what it has to hold
 constexpr size_t MOVING_BOUNDS_CORNERS = 3 * 64;
 constexpr size_t MAX_SHADOW_TRIANGLES = 60000;     // of shapes that move
 static std::atomic<float> sShownSunShadows = 0.0f; // strength in the last frame, 0 = none
+
+// A shadow map takes much longer to draw than to look at. So it stays as it is until the sun has turned by this angle
+// (radians), and this long (seconds) at least. In each map that moves the shadow of something high by about a pixel,
+// far away by more units than close by. The shadows glide, and the cost doesn't grow with the frame rate.
+constexpr float SUN_MAP_ANGLE[SHADOW_CASCADES] = { 0.00015f, 0.00035f, 0.0012f, 0.0035f };
+constexpr float SUN_MAP_SECONDS[SHADOW_CASCADES] = { 1.0f / 120, 1.0f / 90, 1.0f / 60, 1.0f / 30 };
+constexpr float SUN_MAP_JUMP = 0.02f;           // further than this, all maps follow at once
+constexpr float SUN_MAP_QUICK_PICTURE = 0.008f; // seconds. With less than that, only one map is turned in a picture
 
 static bool InvertMatrix(const float in[4][4], float out[4][4]) {
     double m[4][8];
@@ -4558,6 +4593,95 @@ static bool InvertMatrix(const float in[4][4], float out[4][4]) {
     return true;
 }
 
+static void Cross(float out[3], const float a[3], const float b[3]) {
+    for (int i = 0; i < 3; i++) {
+        out[i] = a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3];
+    }
+}
+
+// The size of a texel in the world, for a map that holds a ball of this radius
+static float SunMapTexel(float radius) {
+    return 2.0f * radius / (SHADOW_MAP_SIZE - SHADOW_MAP_STEP - 8);
+}
+
+// Lets the maps follow the camera and the sun, as few of them as possible in one picture. centers and radii are the
+// balls that they have to hold.
+void Interpreter::PlaceSunMaps(const float (&centers)[SHADOW_CASCADES][3], const float (&radii)[SHADOW_CASCADES]) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto since = [now](std::chrono::steady_clock::time_point then) {
+        return std::chrono::duration<float>(now - then).count();
+    };
+    const float* to_light = mShadowDirection;
+    // The lower the sun, the faster its shadows move.
+    const float height = std::clamp(to_light[1] * to_light[1], 0.1f, 1.0f);
+
+    float angles[SHADOW_CASCADES], late[SHADOW_CASCADES];
+    int latest = 0;
+    for (int cascade = 0; cascade < SHADOW_CASCADES; cascade++) {
+        const SunMap& map = mSunMaps[cascade];
+        const float turned[3] = { to_light[0] - map.axis[2][0], to_light[1] - map.axis[2][1],
+                                  to_light[2] - map.axis[2][2] };
+        angles[cascade] = std::sqrt(Dot(turned, turned));
+        late[cascade] =
+            angles[cascade] > SUN_MAP_ANGLE[cascade] * height ? since(map.turned) / SUN_MAP_SECONDS[cascade] : 0.0f;
+        latest = late[cascade] > late[latest] ? cascade : latest;
+    }
+    const bool only_latest = since(mSunMapsTime) < SUN_MAP_QUICK_PICTURE;
+    mSunMapsTime = now;
+
+    for (int cascade = 0; cascade < SHADOW_CASCADES; cascade++) {
+        SunMap& map = mSunMaps[cascade];
+        const float* center = centers[cascade];
+        const float texel = SunMapTexel(radii[cascade]);
+        float way[3]; // from the middle of the map to where it should be
+        for (int i = 0; i < 3; i++) {
+            const float moved[3] = { center[0] - map.middle[0], center[1] - map.middle[1], center[2] - map.middle[2] };
+            way[i] = Dot(moved, map.axis[i]);
+        }
+        constexpr float ROOM = SHADOW_MAP_STEP / 2; // texels
+        const bool leaves = std::abs(way[0]) > ROOM * texel || std::abs(way[1]) > ROOM * texel;
+        const bool anew = map.radius != radii[cascade] || angles[cascade] > 0.5f;
+        if (!anew && !leaves && angles[cascade] < SUN_MAP_JUMP &&
+            (late[cascade] < 1.0f || (only_latest && cascade != latest))) {
+            continue;
+        }
+
+        if (anew) {
+            map.radius = radii[cascade];
+            memcpy(map.axis[2], to_light, sizeof(map.axis[2]));
+            const bool high = std::abs(to_light[1]) > 0.9f;
+            const float up[3] = { high ? 1.0f : 0.0f, high ? 0.0f : 1.0f, 0.0f };
+            Cross(map.axis[0], up, map.axis[2]);
+            NormalizeVector(map.axis[0]);
+            Cross(map.axis[1], map.axis[2], map.axis[0]);
+            memset(map.middle, 0, sizeof(map.middle));
+            for (int i = 0; i < 3; i++) {
+                way[i] = Dot(center, map.axis[i]);
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            // A little further than needed: the camera will most likely go on that way. By whole texels, or the edges
+            // of the shadows would crawl
+            const float ahead = !anew && std::abs(way[i]) > ROOM * texel ? std::copysign(ROOM / 2, way[i]) : 0.0f;
+            way[i] = std::round(way[i] / texel + ahead) * texel;
+        }
+        for (int i = 0; i < 3; i++) {
+            map.middle[i] += way[0] * map.axis[0][i] + way[1] * map.axis[1][i] + way[2] * map.axis[2][i];
+        }
+        if (!anew && angles[cascade] > 0.0f) {
+            // Around the middle and without a twist, so that the texels slide over the ground as little as possible
+            const float along = Dot(map.axis[0], to_light);
+            for (int i = 0; i < 3; i++) {
+                map.axis[0][i] -= along * to_light[i];
+            }
+            NormalizeVector(map.axis[0]);
+            Cross(map.axis[1], to_light, map.axis[0]);
+            memcpy(map.axis[2], to_light, sizeof(map.axis[2]));
+        }
+        map.turned = now;
+    }
+}
+
 // Called for the first lit run of a frame, when the camera and the lights are known: draws the shadow maps.
 bool Interpreter::PrepareSunShadows() {
     mSunShadows = SunShadows::Off;
@@ -4571,7 +4695,8 @@ bool Interpreter::PrepareSunShadows() {
     float best = 0.0f;
     for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
         const F3DLight_t& light = mRsp->current_lights[i].l;
-        float dir[3] = { (float)light.dir[0], (float)light.dir[1], (float)light.dir[2] };
+        float dir[3];
+        GetLightDirection(light, dir);
         if (dir[0] == 0 && dir[1] == 0 && dir[2] == 0) {
             continue;
         }
@@ -4588,6 +4713,7 @@ bool Interpreter::PrepareSunShadows() {
     if (best <= 0.0f || !InvertMatrix(mRsp->P_matrix, inverse)) {
         return false;
     }
+    memcpy(mShadowDirection, to_light, sizeof(mShadowDirection));
     // Shadows get endless near the horizon, where one light takes over from the other: fade them out before that.
     mShadowStrength = std::clamp((to_light[1] - 0.08f) / 0.2f, 0.0f, 1.0f);
     if (mShadowStrength == 0.0f) {
@@ -4617,18 +4743,26 @@ bool Interpreter::PrepareSunShadows() {
         }
     }
 
-    const float up[3] = { std::abs(to_light[1]) > 0.9f ? 1.0f : 0.0f, std::abs(to_light[1]) > 0.9f ? 0.0f : 1.0f, 0 };
-    float axis[3][3]; // right, up and towards the light
-    memcpy(axis[2], to_light, sizeof(to_light));
-    const auto cross = [](float out[3], const float a[3], const float b[3]) {
-        for (int i = 0; i < 3; i++) {
-            out[i] = a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3];
+    // A ball around each map's part of the view keeps its size when the camera turns. The map is a little larger than
+    // that: it can stay as it is for as long as possible.
+    float centers[SHADOW_CASCADES][3] = {}, radii[SHADOW_CASCADES] = {};
+    for (int cascade = 0; cascade < SHADOW_CASCADES; cascade++) {
+        const float from = cascade == 0 ? depth[0] : SHADOW_DISTANCE[cascade - 1] * 0.9f;
+        float points[8][3];
+        for (int i = 0; i < 8; i++) {
+            const float t = ((i < 4 ? from : SHADOW_DISTANCE[cascade]) - depth[0]) / (depth[1] - depth[0]);
+            for (int j = 0; j < 3; j++) {
+                points[i][j] = corners[0][i & 3][j] + (corners[1][i & 3][j] - corners[0][i & 3][j]) * t;
+                centers[cascade][j] += points[i][j] / 8.0f;
+            }
         }
-    };
-    cross(axis[0], up, axis[2]);
-    NormalizeVector(axis[0]);
-    cross(axis[1], axis[2], axis[0]);
-    const auto dot = [](const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+        for (const auto& p : points) {
+            const float d[3] = { p[0] - centers[cascade][0], p[1] - centers[cascade][1], p[2] - centers[cascade][2] };
+            radii[cascade] = std::max(radii[cascade], std::sqrt(Dot(d, d)));
+        }
+        radii[cascade] = std::ceil(radii[cascade] / 16.0f) * 16.0f;
+    }
+    PlaceSunMaps(centers, radii);
 
     // How far a box reaches in this direction
     const auto along = [](const float direction[3], const auto& box) {
@@ -4640,64 +4774,37 @@ bool Interpreter::PrepareSunShadows() {
         }
         return result;
     };
-    // Where every caster lies as the light sees it
-    std::vector<Bounds> bounds;
-    std::vector<const ShadowCaster*> all;
-    float highest = std::numeric_limits<float>::lowest(), lowest = std::numeric_limits<float>::max();
-    for (const ShadowCaster& caster : mLastShadowCasters) {
-        if (!caster.sun) {
-            continue;
-        }
-        all.push_back(&caster);
-        Bounds& b = bounds.emplace_back();
-        for (int i = 0; i < 3; i++) {
-            std::tie(b.lo[i], b.hi[i]) = along(axis[i], caster);
-        }
-        highest = std::max(highest, b.hi[2]);
-        lowest = std::min(lowest, b.lo[2]);
-    }
-    if (bounds.empty()) {
-        highest = lowest = 0.0f;
-    }
     constexpr float MOST = std::numeric_limits<float>::max();
-    Bounds moving = { { MOST, MOST }, { -MOST, -MOST } };
-    for (const Bounds& box : mLastMovingBounds) {
-        for (int i = 0; i < 2; i++) {
-            const auto [lo, hi] = along(axis[i], box);
-            moving.lo[i] = std::min(moving.lo[i], lo);
-            moving.hi[i] = std::max(moving.hi[i], hi);
-        }
-    }
 
     ShadowConstants c{};
     std::vector<const ShadowCaster*> casters[SHADOW_CASCADES];
     memcpy(c.toLight, to_light, sizeof(to_light));
     c.toLight[3] = (float)SHADOW_MAP_SIZE;
     for (int cascade = 0; cascade < SHADOW_CASCADES; cascade++) {
-        // A ball around this cascade's part of the view keeps its size when the camera turns. The map is a little
-        // larger than that and follows in steps of many texels: it can stay as it is for as long as possible, and the
-        // edges of the shadows don't crawl.
-        const float from = cascade == 0 ? depth[0] : SHADOW_DISTANCE[cascade - 1] * 0.9f;
-        float points[8][3], center[3] = {};
-        for (int i = 0; i < 8; i++) {
-            const float t = ((i < 4 ? from : SHADOW_DISTANCE[cascade]) - depth[0]) / (depth[1] - depth[0]);
-            for (int j = 0; j < 3; j++) {
-                points[i][j] = corners[0][i & 3][j] + (corners[1][i & 3][j] - corners[0][i & 3][j]) * t;
-                center[j] += points[i][j] / 8.0f;
+        const auto& [axis, middle, radius, turned] = mSunMaps[cascade];
+        const float texel = SunMapTexel(radius);
+        const float size = texel * SHADOW_MAP_SIZE;
+        const float x = Dot(middle, axis[0]) - size / 2;
+        const float y = Dot(middle, axis[1]) - size / 2;
+
+        // Every map holds the whole height of the scene.
+        float highest = -MOST, lowest = MOST;
+        for (const ShadowCaster& caster : mLastShadowCasters) {
+            if (!caster.sun) {
+                continue;
+            }
+            const auto [low, high] = along(axis[2], caster);
+            lowest = std::min(lowest, low);
+            highest = std::max(highest, high);
+            const auto [left, right] = along(axis[0], caster);
+            const auto [bottom, top] = along(axis[1], caster);
+            if (right > x && left < x + size && top > y && bottom < y + size) {
+                casters[cascade].push_back(&caster);
             }
         }
-        float radius = 0.0f;
-        for (const auto& p : points) {
-            const float d[3] = { p[0] - center[0], p[1] - center[1], p[2] - center[2] };
-            radius = std::max(radius, std::sqrt(dot(d, d)));
+        if (highest < lowest) {
+            highest = lowest = 0.0f;
         }
-        radius = std::ceil(radius / 16.0f) * 16.0f;
-        const float texel = 2.0f * radius / (SHADOW_MAP_SIZE - SHADOW_MAP_STEP - 8);
-        const float size = texel * SHADOW_MAP_SIZE;
-        const float step = texel * SHADOW_MAP_STEP;
-        const float x = std::round(dot(center, axis[0]) / step) * step - size / 2;
-        const float y = std::round(dot(center, axis[1]) / step) * step - size / 2;
-        // Every map holds the whole height of the scene.
         const float back = lowest - 1.0f;
         const float front = highest + 1.0f;
         for (int j = 0; j < 3; j++) {
@@ -4711,6 +4818,14 @@ bool Interpreter::PrepareSunShadows() {
         c.texel[cascade] = texel;
 
         if (cascade < MOVING_SHADOW_CASCADES) {
+            Bounds moving = { { MOST, MOST }, { -MOST, -MOST } };
+            for (const Bounds& box : mLastMovingBounds) {
+                for (int i = 0; i < 2; i++) {
+                    const auto [lo, hi] = along(axis[i], box);
+                    moving.lo[i] = std::min(moving.lo[i], lo);
+                    moving.hi[i] = std::max(moving.hi[i], hi);
+                }
+            }
             // A few texels more than the triangles need, for the soft edge
             const float border = 4.0f * texel;
             float* part = c.moving[cascade];
@@ -4718,13 +4833,6 @@ bool Interpreter::PrepareSunShadows() {
             part[1] = std::max(1.0f - (moving.hi[1] + border - y) / size, 0.0f);
             part[2] = std::min((moving.hi[0] + border - x) / size, 1.0f);
             part[3] = std::min(1.0f - (moving.lo[1] - border - y) / size, 1.0f);
-        }
-
-        for (size_t i = 0; i < bounds.size(); i++) {
-            const Bounds& b = bounds[i];
-            if (b.hi[0] > x && b.lo[0] < x + size && b.hi[1] > y && b.lo[1] < y + size) {
-                casters[cascade].push_back(all[i]);
-            }
         }
     }
     Flush();
@@ -8131,6 +8239,14 @@ extern "C" void gfx_set_light_beams(const float* values, size_t count) {
 // Whether these lights cast shadows. Only the few that matter most do.
 extern "C" void gfx_set_point_light_shadows(bool on) {
     Fast::sPointShadows = on;
+}
+
+// Where the sun or moon stands in the next frame, null = as the game's light says. See sun_direction.h
+extern "C" void gfx_set_sun_direction(const float* direction) {
+    Fast::sKnowsSunDirection = direction != nullptr;
+    if (direction != nullptr) {
+        memcpy(Fast::sSunDirection, direction, sizeof(Fast::sSunDirection));
+    }
 }
 
 // How much brighter the dark parts of rooms without lighting get, 0 (not at all) to 1.

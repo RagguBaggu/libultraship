@@ -659,10 +659,22 @@ class Interpreter {
     enum class SunShadows { Unknown, Off, On } mSunShadows = SunShadows::Unknown; // for the current frame
     int mShadowLight = 0;
     int8_t mShadowLightDir[3]{};
+    float mShadowDirection[3]{};  // the way to the light, more exact than mShadowLightDir
     int mCurrentShadowLight = -1; // number of the same light among the current ones, -1 if it isn't there
     float mShadowStrength = 0;
     bool mRecordShadows = false;         // the sun, the moon or a point light casts shadows in this frame
     float mShadowViewProjection[4][4]{}; // of the camera that the shadow maps are made for
+    // How the map for one part of the view lies in the world. It stays like that until the camera leaves it or the sun
+    // has moved on.
+    struct SunMap {
+        float axis[3][3]{}; // right, up and towards the light. All zero: not used yet
+        float middle[3]{};  // the place in its centre
+        float radius = 0.0f;
+        std::chrono::steady_clock::time_point turned{}; // the last time it followed the sun
+    };
+    std::array<SunMap, SHADOW_CASCADES> mSunMaps;
+    std::chrono::steady_clock::time_point mSunMapsTime{}; // of the last picture with these shadows
+    void PlaceSunMaps(const float (&centers)[SHADOW_CASCADES][3], const float (&radii)[SHADOW_CASCADES]);
     struct {
         bool on = false;    // a mirror image is made: from ICE_MIRROR_START to the end of the frame
         bool ice = false;   // the image is for a floor of ice

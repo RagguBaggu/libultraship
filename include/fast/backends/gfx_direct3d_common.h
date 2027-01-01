@@ -282,6 +282,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
         DrawnShadowMap drawn[SHADOW_CASCADES];
         Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer;
         Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depth;
+        Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler; // compares with the maps
         Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
         Microsoft::WRL::ComPtr<ID3D11PixelShader> cutout_shader;
         Microsoft::WRL::ComPtr<ID3D11InputLayout> mesh_layout;
