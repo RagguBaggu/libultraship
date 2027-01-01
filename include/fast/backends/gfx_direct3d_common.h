@@ -11,11 +11,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include "gfx_rendering_api.h"
 #include "../BackgroundWorkers.h"
 #include "gfx_direct3d11_floor_fog.h"
+#include "gfx_direct3d11_ice_mirror.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
 
@@ -97,8 +99,10 @@ struct ShaderProgramD3D11 {
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_state;
     // Made when first needed. Static meshes, which are kept on the graphics card: [0] plain, +SUN with shadows of the
-    // sun, +POINTS with point lights. +TRIANGLES is for DrawShadowedTriangles.
-    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, NUM_EXTRA_SHADERS = 8 };
+    // sun, +POINTS with point lights. +TRIANGLES is for DrawShadowedTriangles. +MIRROR has only a vertex shader, for
+    // the mirror image on a floor, together with the pixel shader of the same kind without it. TRIANGLES + MIRROR
+    // belongs to the shaders of DrawTriangles.
+    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, MIRROR = 8, NUM_EXTRA_SHADERS = 16 };
     std::shared_ptr<ExtraShadersD3D11> extra_shaders[NUM_EXTRA_SHADERS];
     Microsoft::WRL::ComPtr<ID3D11InputLayout> static_input_layout;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> triangle_input_layouts[4]; // by SUN and POINTS
@@ -169,7 +173,10 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void SetPointLights(const PointLightConstants& constants) override;
     bool SupportsFloorFog() override;
     void DrawFloorFog(const FloorFogDraw& draw) override;
-    void GetGpuTimes(float& frame, float& shadow_maps, float& floor_fog) override;
+    bool StartIceMirror(const IceMirrorDraw& draw) override;
+    void MirrorNextDraw(StaticMeshCull cull, bool sky, bool only_mirrored) override;
+    void LayIceMirror() override;
+    void GetGpuTimes(GpuTimes& times) override;
     void DrawShadowMaps(const ShadowConstants& constants,
                         const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
                         const MovingShadowCasters& moving) override;
@@ -208,8 +215,10 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     D3D_FEATURE_LEVEL mFeatureLevel;
 
   private:
+    friend class IceMirrorD3D11;
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
+    float DecalDepthBias() const;
     // Parts of DrawTriangles that static meshes need too: depth, rasterizer, textures, samplers and constants, and
     // blending.
     void ApplyDrawState();
@@ -222,6 +231,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
                                                 ID3D11InputLayout** input_layout);
     Microsoft::WRL::ComPtr<ID3DBlob> CompileShader(const std::string& source, const char* entry, const char* target);
     void CreateShadowResources();
+    static StaticMeshConstants ShadowedTriangleConstants(uint8_t shade_inputs, uint32_t lights);
+    void SetCull(StaticMeshCull cull);
+    void ForgetDrawState();
 
     HMODULE mDX11Module;
 
@@ -241,6 +253,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerPrimDepthCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mStaticMeshCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPointLightCb;         // made when first needed
+    PointLightConstants mPointLightValues;                      // what is in it
     Microsoft::WRL::ComPtr<ID3D11Buffer> mShadowedVertexBuffer; // the second one of DrawShadowedTriangles, as well
 
     // Shadows of the sun or moon, made when first needed
@@ -291,12 +304,13 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     // Measures how long the graphics card needs. The answers arrive some frames later.
     struct {
         struct {
-            Microsoft::WRL::ComPtr<ID3D11Query> clock, start, end, shadows_start, shadows_end, fog_start, fog_end;
-            bool pending = false, shadows = false, fog = false;
+            Microsoft::WRL::ComPtr<ID3D11Query> clock, start, end, shadows_start, shadows_end, fog_start, fog_end,
+                mirror_start, mirror_end;
+            bool pending = false, shadows = false, fog = false, mirror = false;
         } frames[4];
         int current = 0;
         bool running = false;
-        float frame_ms = 0.0f, shadows_ms = 0.0f, fog_ms = 0.0f; // smoothed
+        GpuTimes times; // smoothed
     } mGpuTimer;
     void StartGpuTimer();
     void StopGpuTimer();
@@ -337,6 +351,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 
     int32_t mRenderTargetHeight;
     int mCurrentFramebuffer;
+    D3D11_VIEWPORT mViewport = {};
+    D3D11_RECT mScissor = {};
+    uint64_t mPicture = 0; // goes up with every one
     FilteringMode mCurrentFilterMode = FILTER_NONE;
 
     // Previous states (to prevent setting states needlessly)
@@ -349,6 +366,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     Microsoft::WRL::ComPtr<ID3D11SamplerState> mLastSamplerStates[SHADER_MAX_TEXTURES] = { nullptr, nullptr };
 
     D3D_PRIMITIVE_TOPOLOGY mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    StaticMeshCull mLastCull = StaticMeshCull::None; // one of the rasterizer states is set, see SetCull
 
     // Cached staging texture for ReadFramebufferToCPU — avoids CreateTexture2D/Release per frame
     Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
@@ -357,10 +375,20 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 
     std::unique_ptr<FloorFogD3D11> mFloorFog; // made when first needed
 
+    std::unique_ptr<IceMirrorD3D11> mIceMirror; // the same
+    struct {
+        bool on = false; // the next draw is kept for the mirror image
+        StaticMeshCull cull;
+        bool sky, only_mirrored;
+    } mMirrorNext;
+
     // The last member, so that they stop before anything they use is gone
     BackgroundWorkers mShaderWorkers{ 4,
                                       []() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); } };
 };
+
+// Another file with shaders. None if it is missing
+std::optional<std::string> dx_include_fs(const std::string& path);
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
                                              bool include_root_signature, bool three_point_filtering, bool use_srgb,

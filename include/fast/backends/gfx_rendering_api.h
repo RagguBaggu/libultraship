@@ -9,6 +9,7 @@
 #include <vector>
 #include "imconfig.h"
 #include "fast/floor_fog.h"
+#include "fast/ice_mirror.h"
 
 namespace Fast {
 struct ShaderProgram;
@@ -213,6 +214,14 @@ class FirstTimeWorkTimer {
     const std::chrono::steady_clock::time_point mStart = std::chrono::steady_clock::now();
 };
 
+// What the graphics card needs for a frame and, as part of that, for some of its parts, in milliseconds. 0 = unknown
+struct GpuTimes {
+    float frame = 0.0f;
+    float shadowMaps = 0.0f;
+    float floorFog = 0.0f;
+    float iceMirror = 0.0f;
+};
+
 class GfxRenderingAPI {
   public:
     virtual ~GfxRenderingAPI() = default;
@@ -290,10 +299,22 @@ class GfxRenderingAPI {
     // state is the same afterwards.
     virtual void DrawFloorFog(const FloorFogDraw& draw) {
     }
-    // What the graphics card needs for a frame and, as part of that, for the shadow maps and the fog on floors, in
-    // milliseconds. 0 = unknown
-    virtual void GetGpuTimes(float& frame, float& shadow_maps, float& floor_fog) {
-        frame = shadow_maps = floor_fog = 0.0f;
+    // A mirror image on the floor. From here on the backend keeps what is drawn after MirrorNextDraw. False: there will
+    // be no mirror image in this frame.
+    virtual bool StartIceMirror(const IceMirrorDraw& draw) {
+        return false;
+    }
+    // The next draw also shows in the mirror. It may have triangles that should be left out in the picture, in the
+    // mirror image or in both, so the graphics card has to do that, as with DrawStaticMesh. sky: it is so far away that
+    // the camera never gets closer to it. only_mirrored: it can't be seen in the picture itself. Only for meshes
+    virtual void MirrorNextDraw(StaticMeshCull cull, bool sky, bool only_mirrored) {
+    }
+    // Lays the image onto the floor. The drawing state is the same afterwards. What is kept from now on shows in the
+    // image of the next frame.
+    virtual void LayIceMirror() {
+    }
+    virtual void GetGpuTimes(GpuTimes& times) {
+        times = {};
     }
     virtual void Init() = 0;
     virtual void OnResize() = 0;

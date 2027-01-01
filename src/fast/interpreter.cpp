@@ -170,6 +170,9 @@ static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 void Interpreter::Flush() {
     if (mBufVboLen > 0) {
         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
+        if (mBufMirrored.has_value()) {
+            MirrorNextDraw(*mBufMirrored, false);
+        }
         if (mBufShadeInputs != 0) {
             mRapi->DrawShadowedTriangles(
                 mBufVbo, mBufVboLen, mBufVboNumTris,
@@ -1790,6 +1793,13 @@ static bool IsPaintedActor(uint32_t extra_geometry_mode, uint32_t geometry_mode,
 // Lights_BindPoint in the game marks the lights with this. They come from torches, flames or Navi.
 constexpr char POINT_LIGHT_MARK = 'P';
 
+// Which sides of the picture it lies beyond, as bits. If that is the same side for all corners of a shape, the shape
+// can't be seen.
+static uint8_t ClipRejection(float x, float y, float z, float w) {
+    // Not CLIP_NEAR (z < -w)
+    return (x < -w ? 1 : 0) | (x > w ? 2 : 0) | (y < -w ? 4 : 0) | (y > w ? 8 : 0) | (z > w ? 32 : 0);
+}
+
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
     // Local copies: the compiler can't prove that writing a loaded vertex leaves the matrix alone.
     float mp[4][4];
@@ -1810,6 +1820,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                           memcmp(mRsp->P_matrix, mShadowViewProjection, sizeof(mShadowViewProjection)) == 0;
     const bool in_sun = in_scene && mSunShadows == SunShadows::On && !painted;
     const bool room_lights = in_scene && mPointLights == PointLights::On;
+    const bool mirrored = IsMirrored();
     uint32_t lights = 0;
     float to_world[3][3]; // for normals, which all have about the same length
     if ((mRecordShadows || room_lights) && n_vertices != 0) {
@@ -2013,23 +2024,17 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         d->u = U;
         d->v = V;
 
-        // trivial clip rejection
-        d->clip_rej = 0;
-        if (x < -w) {
-            d->clip_rej |= 1; // CLIP_LEFT
-        }
-        if (x > w) {
-            d->clip_rej |= 2; // CLIP_RIGHT
-        }
-        if (y < -w) {
-            d->clip_rej |= 4; // CLIP_BOTTOM
-        }
-        if (y > w) {
-            d->clip_rej |= 8; // CLIP_TOP
-        }
-        // if (z < -w) d->clip_rej |= 16; // CLIP_NEAR
-        if (z > w) {
-            d->clip_rej |= 32; // CLIP_FAR
+        d->clip_rej = ClipRejection(x, y, z, w);
+        d->mirrored = mirrored;
+        if (mirrored) {
+            const float* h = mMirror.height;
+            const float* up = mMirror.up;
+            const float height = x * h[0] + y * h[1] + z * h[2] + w * h[3], down = 2.0f * height;
+            d->mirror[0] = x - down * up[0];
+            d->mirror[1] = y - down * up[1];
+            d->mirror[2] = w - down * up[3];
+            d->mirror_rej = ClipRejection(d->mirror[0], d->mirror[1], z - down * up[2], d->mirror[2]) |
+                            (height < 0.0f ? 64 : 0); // below the floor
         }
 
         d->x = x;
@@ -2570,46 +2575,52 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     // if (rand()%2) return;
 
-    if (v1->clip_rej & v2->clip_rej & v3->clip_rej) {
-        // The whole triangle lies outside the visible area
+    // If not, the whole triangle lies outside the visible area
+    bool visible = (v1->clip_rej & v2->clip_rej & v3->clip_rej) == 0;
+    const bool mirrored = mMirror.on && !is_rect && v1->mirrored && v2->mirrored && v3->mirrored;
+    bool in_mirror = mirrored && ((v1->mirror_rej & v2->mirror_rej & v3->mirror_rej) == 0 || mMirror.sky);
+    if (!visible && !in_mirror) {
         return;
     }
 
     const uint32_t cull_both = get_attr(CULL_BOTH);
     const uint32_t cull_front = get_attr(CULL_FRONT);
     const uint32_t cull_back = get_attr(CULL_BACK);
+    const uint32_t cull_type = mRsp->geometry_mode & cull_both;
 
-    if ((mRsp->geometry_mode & cull_both) != 0) {
-        float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
-        float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
-        float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
-        float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
-        float cross = dx1 * dy2 - dy1 * dx2;
-
-        if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
-            // If one vertex lies behind the eye, negating cross will give the correct result.
-            // If all vertices lie behind the eye, the triangle will be rejected anyway.
-            cross = -cross;
+    if (cull_type != 0) {
+        if (cull_type == cull_both) {
+            // Why is this even an option?
+            return;
         }
-
         // G_EX_INVERT_CULLING is a LUS extension, not tied to a specific ucode,
         // so apply it regardless of the active microcode handler.
-        if ((mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0) {
-            cross = -cross;
+        const bool inverted = (mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0;
+        if (visible) {
+            float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
+            float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
+            float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
+            float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
+            float cross = dx1 * dy2 - dy1 * dx2;
+
+            if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
+                // If one vertex lies behind the eye, negating cross will give the correct result.
+                // If all vertices lie behind the eye, the triangle will be rejected anyway.
+                cross = -cross;
+            }
+            if (inverted) {
+                cross = -cross;
+            }
+            visible = cull_type == cull_front ? cross > 0 : cross < 0;
         }
-
-        auto cull_type = mRsp->geometry_mode & cull_both;
-
-        if (cull_type == cull_front) {
-            if (cross <= 0) {
-                return;
-            }
-        } else if (cull_type == cull_back) {
-            if (cross >= 0) {
-                return;
-            }
-        } else if (cull_type == cull_both) {
-            // Why is this even an option?
+        if (in_mirror && !mMirror.sky) {
+            // The same without dividing by w. In a mirror everything turns the other way round.
+            const float *a = v1->mirror, *b = v2->mirror, *c = v3->mirror;
+            const float cross = a[0] * (b[1] * c[2] - c[1] * b[2]) - a[1] * (b[0] * c[2] - c[0] * b[2]) +
+                                a[2] * (b[0] * c[1] - c[0] * b[1]);
+            in_mirror = (cull_type == cull_front) != inverted ? cross > 0 : cross < 0;
+        }
+        if (!visible && !in_mirror) {
             return;
         }
     }
@@ -2628,6 +2639,14 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         Flush();
         mBufShadeInputs = shade_inputs;
         mBufLights = 0;
+    }
+    if (mirrored || mBufMirrored.has_value()) {
+        // What only one of them shows is left out by the graphics card.
+        const auto cull = mirrored ? std::optional(CullMode()) : std::nullopt;
+        if (cull != mBufMirrored) {
+            Flush();
+            mBufMirrored = cull;
+        }
     }
     if (shade_inputs != 0) {
         mBufSun |= in_sun;
@@ -5020,6 +5039,94 @@ void Interpreter::DrawFloorFog(size_t area) {
     mRapi->DrawFloorFog(draw);
 }
 
+// ---- Mirror images on floors --------------------------------------------------------------------------------------
+
+static std::optional<IceMirror> sIceMirror;
+
+// When the camera of the scene is set, before anything is drawn
+void Interpreter::StartIceMirror() {
+    Flush();
+    mMirror.on = false;
+    float inverse[4][4];
+    if (!sIceMirror.has_value() || mFbActive || !InvertMatrix(mRsp->P_matrix, inverse) || inverse[2][3] == 0.0f) {
+        return;
+    }
+    // The game keeps the view in the projection matrix. The camera is the one point with x, y and w = 0.
+    IceMirrorDraw draw = { *sIceMirror };
+    const float floor = draw.mirror.y, aspect = AdjXForAspectRatio(1.0f);
+    for (int i = 0; i < 3; i++) {
+        draw.eye[i] = inverse[2][i] / inverse[2][3];
+    }
+    if (draw.eye[1] < floor + 1.0f) {
+        return;
+    }
+    // For places as in LoadedVertex: x is adjusted to the shape of the window.
+    float height[4], up[4];
+    for (int i = 0; i < 4; i++) {
+        const float to = i == 0 ? 1.0f / aspect : 1.0f;
+        height[i] = (inverse[i][1] - floor * inverse[i][3]) * to;
+        draw.overEye[i] = (inverse[i][1] - draw.eye[1] * inverse[i][3]) * to;
+        up[i] = mRsp->P_matrix[1][i] * (i == 0 ? aspect : 1.0f);
+        for (int j = 0; j < 4; j++) {
+            draw.toWorld[j][i] = inverse[i][j] * to;
+            draw.toPicture[i][j] = mRsp->P_matrix[j][i] * (i == 0 ? aspect : 1.0f);
+        }
+    }
+    memcpy(mMirror.height, height, sizeof(height));
+    memcpy(mMirror.up, up, sizeof(up));
+    // In the picture z goes from 0 to w instead of -w to w.
+    const auto from = [](float(&plane)[4]) {
+        plane[3] -= plane[2];
+        plane[2] *= 2.0f;
+    };
+    from(height);
+    from(draw.overEye);
+    std::for_each(std::begin(draw.toWorld), std::end(draw.toWorld), from);
+    up[2] = (up[2] + up[3]) / 2.0f;
+    for (int i = 0; i < 4; i++) {
+        draw.toPicture[2][i] = (draw.toPicture[2][i] + draw.toPicture[3][i]) / 2.0f;
+    }
+    memcpy(draw.height, height, sizeof(height));
+    memcpy(draw.up, up, sizeof(up));
+
+    memcpy(mMirror.viewProjection, mRsp->P_matrix, sizeof(mMirror.viewProjection));
+    mMirror.floor = floor;
+    mMirror.sky = true;
+    mMirror.on = mRapi->StartIceMirror(draw);
+}
+
+void Interpreter::LayIceMirror() {
+    if (!mMirror.on || mFbActive) {
+        return;
+    }
+    Flush();
+    ApplyViewportAndScissor();
+    mRapi->LayIceMirror();
+}
+
+// Menus and things in front of the camera have a camera of their own.
+bool Interpreter::IsMirrored() const {
+    return mMirror.on && !mFbActive &&
+           memcmp(mRsp->P_matrix, mMirror.viewProjection, sizeof(mMirror.viewProjection)) == 0;
+}
+
+// For a draw with the current state
+void Interpreter::MirrorNextDraw(StaticMeshCull cull, bool onlyMirrored) {
+    // The sky is drawn first, and neither looks at the depth nor leaves any.
+    mMirror.sky &= mRenderingState.depth_test_and_mask == 0;
+    mRapi->MirrorNextDraw(cull, mMirror.sky, onlyMirrored);
+}
+
+// Which side of triangles the current state leaves out, for the graphics card
+StaticMeshCull Interpreter::CullMode() const {
+    const uint32_t cull = mRsp->geometry_mode & get_attr(CULL_BOTH);
+    if (cull == 0) {
+        return StaticMeshCull::None;
+    }
+    const bool inverted = (mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0;
+    return (cull == get_attr(CULL_BACK)) != inverted ? StaticMeshCull::Back : StaticMeshCull::Front;
+}
+
 // The triangle state has to be prepared.
 void Interpreter::RecordShadowCaster(const StaticRun& run, bool sun) {
     const uint32_t mode = mRdp->other_mode_l;
@@ -5191,10 +5298,21 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         RecordShadowCaster(run, shadows);
     }
 
-    // Skip the run if all corners of its bounds lie on the wrong side of one clip plane (not near, see GfxSpVertex).
+    bool in_mirror = IsMirrored(), painted_mirror = false;
+    if (in_mirror) {
+        float world[3][4], lo[3], hi[3];
+        FillWorldMatrix(run, world, lo, hi);
+        const float lowest = lo[1] - mMirror.floor, highest = hi[1] - mMirror.floor;
+        painted_mirror = lowest > ICE_MIRROR_PAINTED - 0.5f && highest < ICE_MIRROR_PAINTED + 0.5f &&
+                         highest - lowest < 0.1f && std::min(hi[0] - lo[0], hi[2] - lo[2]) > ICE_MIRROR_PAINTED_SIZE &&
+                         BlendsIntoPicture(mRdp->other_mode_l);
+        in_mirror = highest > ICE_MIRROR_FLAT;
+    }
+
+    // Skip the run if all corners of its bounds lie on the wrong side of one clip plane.
     const float aspect = AdjXForAspectRatio(1.0f);
-    int outside = 1 | 2 | 4 | 8 | 32;
-    for (int corner = 0; corner < 8 && outside != 0; corner++) {
+    uint8_t outside = 0xFF, outside_mirror = in_mirror ? 0xFF : 0;
+    for (int corner = 0; corner < 8 && (outside != 0 || outside_mirror != 0); corner++) {
         const float p[3] = { corner & 1 ? run.hi[0] : run.lo[0], corner & 2 ? run.hi[1] : run.lo[1],
                              corner & 4 ? run.hi[2] : run.lo[2] };
         float c[4];
@@ -5203,13 +5321,24 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
                    mRsp->MP_matrix[3][i];
         }
         c[0] *= aspect;
-        outside &= (c[0] < -c[3] ? 1 : 0) | (c[0] > c[3] ? 2 : 0) | (c[1] < -c[3] ? 4 : 0) | (c[1] > c[3] ? 8 : 0) |
-                   (c[2] > c[3] ? 32 : 0);
+        outside &= ClipRejection(c[0], c[1], c[2], c[3]);
+        if (in_mirror) {
+            float down = 0.0f;
+            for (int i = 0; i < 4; i++) {
+                down += 2.0f * c[i] * mMirror.height[i];
+            }
+            for (int i = 0; i < 4; i++) {
+                c[i] -= down * mMirror.up[i];
+            }
+            outside_mirror &= ClipRejection(c[0], c[1], c[2], c[3]);
+        }
     }
+    const bool visible = outside == 0 && !painted_mirror;
+    in_mirror &= outside_mirror == 0 || mMirror.sky;
 
     // Draw it, unless it is out of view or culls both sides.
     const uint32_t cull = mRsp->geometry_mode & get_attr(CULL_BOTH);
-    if (outside != 0 && !run.prepared && gFirstTimeWorks.Ms() < PREPARE_MS) {
+    if (!visible && !run.prepared && gFirstTimeWorks.Ms() < PREPARE_MS) {
         // The camera may turn towards it at any time.
         if (!mTriState.valid) {
             PrepareTriState(false);
@@ -5217,7 +5346,7 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
         mRapi->PrepareStaticMeshShaders(shadows);
         run.prepared = true;
     }
-    if (outside == 0 && (cull == 0 || cull != get_attr(CULL_BOTH))) {
+    if ((visible || in_mirror) && (cull == 0 || cull != get_attr(CULL_BOTH))) {
         run.prepared = true;
         // Selects shader, textures, samplers, depth and blend state as for any triangle.
         if (!mTriState.valid) {
@@ -5242,13 +5371,11 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
             constants.sunShadows[2] = (float)(lights & 0xFFFF);
             constants.sunShadows[3] = (float)(lights >> 16);
         }
-        StaticMeshCull mesh_cull = StaticMeshCull::None;
-        if (cull != 0) {
-            const bool inverted = (mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0;
-            mesh_cull = (cull == get_attr(CULL_BACK)) != inverted ? StaticMeshCull::Back : StaticMeshCull::Front;
-        }
         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
-        mRapi->DrawStaticMesh(run.mesh, constants, mesh_cull);
+        if (in_mirror) {
+            MirrorNextDraw(CullMode(), !visible);
+        }
+        mRapi->DrawStaticMesh(run.mesh, constants, CullMode());
     }
 
     // The commands of the run are skipped, so the RSP vertex buffer doesn't hold its vertices. Note where they are, in
@@ -5774,6 +5901,15 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
 
 bool gfx_floor_fog_handler_custom(F3DGfx** cmd0) {
     mInstance.lock()->DrawFloorFog((*cmd0)->words.w1);
+    return false;
+}
+
+bool gfx_ice_mirror_handler_custom(F3DGfx** cmd0) {
+    if ((*cmd0)->words.w1 == ICE_MIRROR_START) {
+        mInstance.lock()->StartIceMirror();
+    } else {
+        mInstance.lock()->LayIceMirror();
+    }
     return false;
 }
 
@@ -6341,12 +6477,13 @@ static constexpr UcodeHandler otrHandlers = {
     { OTR_G_FILLWIDERECT, { "G_FILLWIDERECT", gfx_fill_wide_rect_handler_custom } },         // G_FILLWIDERECT (0x38)
     { OTR_G_SETGRAYSCALE, { "G_SETGRAYSCALE", gfx_set_grayscale_handler_custom } },          // G_SETGRAYSCALE (0x39)
     { OTR_G_EXTRAGEOMETRYMODE,
-      { "G_EXTRAGEOMETRYMODE", gfx_extra_geometry_mode_handler_custom } }, // G_EXTRAGEOMETRYMODE (0x3a)
-    { OTR_G_COPYFB, { "G_COPYFB", gfx_copy_fb_handler_custom } },          // G_COPYFB (0x3b)
-    { OTR_G_IMAGERECT, { "G_IMAGERECT", gfx_image_rect_handler_custom } }, // G_IMAGERECT (0x3c)
-    { OTR_G_DL_INDEX, { "G_DL_INDEX", gfx_dl_index_handler } },            // G_DL_INDEX (0x3d)
-    { OTR_G_READFB, { "G_READFB", gfx_read_fb_handler_custom } },          // G_READFB (0x3e)
-    { OTR_G_FLOOR_FOG, { "G_FLOOR_FOG", gfx_floor_fog_handler_custom } },  // G_FLOOR_FOG (0x4d)
+      { "G_EXTRAGEOMETRYMODE", gfx_extra_geometry_mode_handler_custom } },   // G_EXTRAGEOMETRYMODE (0x3a)
+    { OTR_G_COPYFB, { "G_COPYFB", gfx_copy_fb_handler_custom } },            // G_COPYFB (0x3b)
+    { OTR_G_IMAGERECT, { "G_IMAGERECT", gfx_image_rect_handler_custom } },   // G_IMAGERECT (0x3c)
+    { OTR_G_DL_INDEX, { "G_DL_INDEX", gfx_dl_index_handler } },              // G_DL_INDEX (0x3d)
+    { OTR_G_READFB, { "G_READFB", gfx_read_fb_handler_custom } },            // G_READFB (0x3e)
+    { OTR_G_FLOOR_FOG, { "G_FLOOR_FOG", gfx_floor_fog_handler_custom } },    // G_FLOOR_FOG (0x4d)
+    { OTR_G_ICE_MIRROR, { "G_ICE_MIRROR", gfx_ice_mirror_handler_custom } }, // G_ICE_MIRROR (0x4e)
     { OTR_G_REGBLENDEDTEX,
       { "G_REGBLENDEDTEX", gfx_register_blended_texture_handler_custom } },         // G_REGBLENDEDTEX (0x3f)
     { OTR_G_SETINTENSITY, { "G_SETINTENSITY", gfx_set_intensity_handler_custom } }, // G_SETINTENSITY (0x40)
@@ -6837,6 +6974,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         sShownPointShadows.clear(); // there was no static run
     }
     mPointLights = PointLights::Unknown;
+    mMirror.on = false;
     mRecordShadows = false;
     mLastShadowCasters.swap(mShadowCasters);
     mShadowCasters.clear();
@@ -7350,13 +7488,21 @@ extern "C" void gfx_part_end(const char* part, const char* name, double start) {
     Fast::NoteGamePart(part, name, (float)(gfx_part_start() - start));
 }
 
-// What the graphics card needs for a frame and, as part of that, for the shadow maps and for fog on floors, in
-// milliseconds. 0 = unknown
-extern "C" void gfx_get_gpu_times(float* frame, float* shadow_maps, float* floor_fog) {
-    *frame = *shadow_maps = *floor_fog = 0.0f;
-    if (auto instance = Fast::mInstance.lock(); instance != nullptr && instance->mRapi != nullptr) {
-        instance->mRapi->GetGpuTimes(*frame, *shadow_maps, *floor_fog);
+// What the graphics card needs for a frame and, as part of that, for some of its parts, in milliseconds. 0 = unknown
+extern "C" void gfx_get_gpu_times(float* frame, float* shadow_maps, float* floor_fog, float* ice_mirror) {
+    Fast::GpuTimes times;
+    if (const auto instance = Fast::mInstance.lock(); instance != nullptr && instance->mRapi != nullptr) {
+        instance->mRapi->GetGpuTimes(times);
     }
+    *frame = times.frame;
+    *shadow_maps = times.shadowMaps;
+    *floor_fog = times.floorFog;
+    *ice_mirror = times.iceMirror;
+}
+
+// See ice_mirror.h
+extern "C" void gfx_set_ice_mirror(const IceMirror* mirror) {
+    Fast::sIceMirror = mirror != nullptr ? std::optional(*mirror) : std::nullopt;
 }
 
 // See floor_fog.h

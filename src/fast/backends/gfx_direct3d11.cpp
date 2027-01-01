@@ -55,8 +55,6 @@ using namespace Microsoft::WRL; // For ComPtr
 
 namespace Fast {
 
-std::optional<std::string> dx_include_fs(const std::string& path);
-
 GfxRenderingAPIDX11::~GfxRenderingAPIDX11() {
 }
 
@@ -397,6 +395,9 @@ void GfxRenderingAPIDX11::LoadShader(struct ShaderProgram* new_prg) {
 }
 
 void GfxRenderingAPIDX11::ClearShaderCache() {
+    if (mIceMirror != nullptr) {
+        mIceMirror->Forget();
+    }
     mShaderProgramPool.clear();
 }
 
@@ -644,29 +645,43 @@ void GfxRenderingAPIDX11::SetZmodeDecal(bool zmode_decal) {
 }
 
 void GfxRenderingAPIDX11::SetViewport(int x, int y, int width, int height) {
-    D3D11_VIEWPORT viewport;
-    viewport.TopLeftX = x;
-    viewport.TopLeftY = mRenderTargetHeight - y - height;
-    viewport.Width = width;
-    viewport.Height = height;
-    viewport.MinDepth = 0.0f;
-    viewport.MaxDepth = 1.0f;
+    mViewport.TopLeftX = x;
+    mViewport.TopLeftY = mRenderTargetHeight - y - height;
+    mViewport.Width = width;
+    mViewport.Height = height;
+    mViewport.MinDepth = 0.0f;
+    mViewport.MaxDepth = 1.0f;
 
-    mContext->RSSetViewports(1, &viewport);
+    mContext->RSSetViewports(1, &mViewport);
 }
 
 void GfxRenderingAPIDX11::SetScissor(int x, int y, int width, int height) {
-    D3D11_RECT rect;
-    rect.left = x;
-    rect.top = mRenderTargetHeight - y - height;
-    rect.right = x + width;
-    rect.bottom = mRenderTargetHeight - y;
+    mScissor.left = x;
+    mScissor.top = mRenderTargetHeight - y - height;
+    mScissor.right = x + width;
+    mScissor.bottom = mRenderTargetHeight - y;
 
-    mContext->RSSetScissorRects(1, &rect);
+    mContext->RSSetScissorRects(1, &mScissor);
 }
 
 void GfxRenderingAPIDX11::SetUseAlpha(bool use_alpha) {
     // Already part of the pipeline state from shader info
+}
+
+float GfxRenderingAPIDX11::DecalDepthBias() const {
+    // SSDB = SlopeScaledDepthBias 120 leads to -2 at 240p which is the same as N64 mode which has very little
+    // fighting
+    const int n64modeFactor = 120;
+    const int noVanishFactor = 100;
+    switch (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
+        case 1: // scaled z-fighting (N64 mode like)
+            return -1.0f * (float)mRenderTargetHeight / n64modeFactor;
+        case 2: // no vanishing paths
+            return -1.0f * (float)mRenderTargetHeight / noVanishFactor;
+        case 0: // disabled
+        default:
+            return -2.0f;
+    }
 }
 
 void GfxRenderingAPIDX11::ApplyDrawState() {
@@ -708,24 +723,7 @@ void GfxRenderingAPIDX11::ApplyDrawState() {
         rasterizer_desc.CullMode = D3D11_CULL_NONE;
         rasterizer_desc.FrontCounterClockwise = true;
         rasterizer_desc.DepthBias = 0;
-        // SSDB = SlopeScaledDepthBias 120 leads to -2 at 240p which is the same as N64 mode which has very little
-        // fighting
-        const int n64modeFactor = 120;
-        const int noVanishFactor = 100;
-        float SSDB = -2;
-
-        switch (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
-            case 1: // scaled z-fighting (N64 mode like)
-                SSDB = -1.0f * (float)mRenderTargetHeight / n64modeFactor;
-                break;
-            case 2: // no vanishing paths
-                SSDB = -1.0f * (float)mRenderTargetHeight / noVanishFactor;
-                break;
-            case 0: // disabled
-            default:
-                SSDB = -2;
-        }
-        rasterizer_desc.SlopeScaledDepthBias = mCurrentZmodeDecal ? SSDB : 0.0f;
+        rasterizer_desc.SlopeScaledDepthBias = mCurrentZmodeDecal ? DecalDepthBias() : 0.0f;
         rasterizer_desc.DepthBiasClamp = 0.0f;
         rasterizer_desc.DepthClipEnable = false;
         rasterizer_desc.ScissorEnable = true;
@@ -734,6 +732,7 @@ void GfxRenderingAPIDX11::ApplyDrawState() {
 
         ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mRasterizerState.GetAddressOf()));
         mContext->RSSetState(mRasterizerState.Get());
+        mLastCull = StaticMeshCull::None;
     }
 
     bool textures_changed = false;
@@ -811,21 +810,25 @@ void GfxRenderingAPIDX11::ApplyBlendState() {
 
 void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     ApplyDrawState();
+    ApplyBlendState(); // The same shader can cover, or add light
 
     // Set vertex buffer data
 
-    D3D11_MAPPED_SUBRESOURCE ms;
-    ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
-    mContext->Map(mVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms);
-    memcpy(ms.pData, buf_vbo, buf_vbo_len * sizeof(float));
-    mContext->Unmap(mVertexBuffer.Get(), 0);
+    const auto next = std::exchange(mMirrorNext, {});
+    IceMirrorD3D11::Place place = { { mVertexBuffer.Get() }, {} };
+    const bool mirrored =
+        next.on && mIceMirror->KeepTriangles({ ShaderProgramD3D11::TRIANGLES, mShaderProgram->pixel_shader.Get(),
+                                               mShaderProgram->input_layout.Get() },
+                                             next.cull, next.sky, buf_vbo, buf_vbo_num_tris, nullptr, place);
+    if (!mirrored) {
+        UploadBuffer(mVertexBuffer.Get(), buf_vbo, buf_vbo_len * sizeof(float));
+    }
 
     uint32_t stride = mShaderProgram->numFloats * sizeof(float);
-    uint32_t offset = 0;
 
-    if (mLastVertexBufferStride != stride) {
-        mLastVertexBufferStride = stride;
-        mContext->IASetVertexBuffers(0, 1, mVertexBuffer.GetAddressOf(), &stride, &offset);
+    if (mirrored || mLastVertexBufferStride != stride) {
+        mLastVertexBufferStride = mirrored ? 0 : stride;
+        mContext->IASetVertexBuffers(0, 1, place.buffers, &stride, place.offsets);
     }
 
     if (mLastShaderProgram != mShaderProgram) {
@@ -834,14 +837,35 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->VSSetShader(mShaderProgram->vertex_shader.Get(), 0, 0);
         mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
     }
-    ApplyBlendState(); // The same shader can cover, or add light
 
     if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
         mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
+    SetCull(next.on ? next.cull : StaticMeshCull::None);
     mContext->Draw(buf_vbo_num_tris * 3, 0);
+}
+
+// For the next draw, until SetCull(StaticMeshCull::None) or ApplyDrawState with another state
+void GfxRenderingAPIDX11::SetCull(StaticMeshCull cull) {
+    if (cull == mLastCull) {
+        return;
+    }
+    mLastCull = cull;
+    if (cull == StaticMeshCull::None) {
+        mContext->RSSetState(mRasterizerState.Get());
+        return;
+    }
+    // The current rasterizer state with culling added. Made again after ApplyDrawState has replaced that state.
+    auto& state = mCulledRasterizerStates[cull == StaticMeshCull::Back ? 1 : 0];
+    if (state == nullptr) {
+        D3D11_RASTERIZER_DESC desc;
+        mRasterizerState->GetDesc(&desc);
+        desc.CullMode = cull == StaticMeshCull::Back ? D3D11_CULL_BACK : D3D11_CULL_FRONT;
+        ThrowIfFailed(mDevice->CreateRasterizerState(&desc, state.GetAddressOf()));
+    }
+    mContext->RSSetState(state.Get());
 }
 
 // VSStatic is compiled for shader model 4.0, which needs feature level 10.0.
@@ -983,7 +1007,7 @@ void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int ki
         ThrowIfFailed(mDevice->CreateVertexShader(shaders.vertex_code->GetBufferPointer(),
                                                   shaders.vertex_code->GetBufferSize(), nullptr,
                                                   shaders.vertex.GetAddressOf()));
-        if (kind != 0) {
+        if (kind != 0 && (kind & ShaderProgramD3D11::MIRROR) == 0) {
             const ComPtr<ID3DBlob> pixel_code = CompileShader(shaders.source, "PSMain", "ps_4_0");
             ThrowIfFailed(mDevice->CreatePixelShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(),
                                                      nullptr, shaders.pixel.GetAddressOf()));
@@ -1015,6 +1039,9 @@ const ExtraShadersD3D11* GfxRenderingAPIDX11::GetExtraShaders(ShaderProgramD3D11
         shaders->source = gfx_direct3d_common_build_shader(
             numFloats, cc_features, false, mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode,
             (kind & ShaderProgramD3D11::SUN) != 0, (kind & ShaderProgramD3D11::POINTS) != 0);
+        if ((kind & ShaderProgramD3D11::MIRROR) != 0) {
+            shaders->source = IceMirrorD3D11::MirrorVertexShaders(std::move(shaders->source));
+        }
     }
     if (when == When::Now) {
         CompileExtraShaders(*shaders, kind);
@@ -1113,6 +1140,14 @@ const ExtraShadersD3D11* GfxRenderingAPIDX11::GetTriangleShaders(ShaderProgramD3
     return shaders;
 }
 
+static int KindOf(const ShaderProgramD3D11& program, const ExtraShadersD3D11* shaders) {
+    int kind = 0;
+    while (program.extra_shaders[kind].get() != shaders) {
+        kind++;
+    }
+    return kind;
+}
+
 // The body of a character is made of flat triangles, and it has moved since the shadow maps were drawn. So parts of it
 // that are close to each other cast no shadows on each other.
 constexpr float ACTOR_SHADOW_DISTANCE = 8.0f;
@@ -1121,6 +1156,19 @@ constexpr float ACTOR_LIGHT_DISTANCE = 20.0f;
 // The pictures of rooms are dark, so light makes them up to twice as bright. Those of characters are made to be shown
 // as they are, and Navi is always near Link.
 constexpr float ACTOR_LESS_BRIGHT = 0.8f;
+
+StaticMeshConstants GfxRenderingAPIDX11::ShadowedTriangleConstants(uint8_t shade_inputs, uint32_t lights) {
+    StaticMeshConstants constants{};
+    for (int i = 0; i < 7; i++) {
+        std::fill_n(constants.inputShade[i], 3, shade_inputs >> i & 1 ? 1.0f : 0.0f);
+    }
+    constants.sunShadows[2] = (float)(lights & 0xFFFF);
+    constants.sunShadows[3] = (float)(lights >> 16);
+    constants.movingShadows[0] = ACTOR_SHADOW_DISTANCE;
+    constants.movingShadows[1] = ACTOR_LIGHT_DISTANCE;
+    constants.movingShadows[2] = ACTOR_LESS_BRIGHT;
+    return constants;
+}
 
 void GfxRenderingAPIDX11::DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris,
                                                 const ShadowedTriangles& triangles) {
@@ -1143,25 +1191,20 @@ void GfxRenderingAPIDX11::DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_
 
     ApplyDrawState();
     ApplyBlendState();
-    UploadBuffer(mVertexBuffer.Get(), buf_vbo, buf_vbo_len * sizeof(float));
-    UploadBuffer(mShadowedVertexBuffer.Get(), triangles.values,
-                 buf_vbo_num_tris * 3 * triangles.floats * sizeof(float));
-    StaticMeshConstants constants{};
-    for (int i = 0; i < 7; i++) {
-        std::fill_n(constants.inputShade[i], 3, triangles.shadeInputs >> i & 1 ? 1.0f : 0.0f);
+    const auto next = std::exchange(mMirrorNext, {});
+    IceMirrorD3D11::Place place = { { mVertexBuffer.Get(), mShadowedVertexBuffer.Get() }, {} };
+    if (!next.on || !mIceMirror->KeepTriangles({ KindOf(*mShaderProgram, shaders), shaders->pixel.Get(), input_layout },
+                                               next.cull, next.sky, buf_vbo, buf_vbo_num_tris, &triangles, place)) {
+        UploadBuffer(mVertexBuffer.Get(), buf_vbo, buf_vbo_len * sizeof(float));
+        UploadBuffer(mShadowedVertexBuffer.Get(), triangles.values,
+                     buf_vbo_num_tris * 3 * triangles.floats * sizeof(float));
     }
-    constants.sunShadows[2] = (float)(triangles.lights & 0xFFFF);
-    constants.sunShadows[3] = (float)(triangles.lights >> 16);
-    constants.movingShadows[0] = ACTOR_SHADOW_DISTANCE;
-    constants.movingShadows[1] = ACTOR_LIGHT_DISTANCE;
-    constants.movingShadows[2] = ACTOR_LESS_BRIGHT;
+    const StaticMeshConstants constants = ShadowedTriangleConstants(triangles.shadeInputs, triangles.lights);
     UploadBuffer(mStaticMeshCb.Get(), &constants, sizeof(constants));
 
-    ID3D11Buffer* buffers[2] = { mVertexBuffer.Get(), mShadowedVertexBuffer.Get() };
     const UINT strides[2] = { mShaderProgram->numFloats * (UINT)sizeof(float),
                               (UINT)(triangles.floats * sizeof(float)) };
-    const UINT offsets[2] = {};
-    mContext->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+    mContext->IASetVertexBuffers(0, 2, place.buffers, strides, place.offsets);
     mContext->IASetInputLayout(input_layout);
     mContext->VSSetShader(shaders->vertex.Get(), 0, 0);
     mContext->PSSetShader(shaders->pixel.Get(), 0, 0);
@@ -1169,6 +1212,7 @@ void GfxRenderingAPIDX11::DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_
         mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
+    SetCull(next.on ? next.cull : StaticMeshCull::None);
     mContext->Draw((UINT)buf_vbo_num_tris * 3, 0);
 
     // DrawTriangles has to set its own shaders again.
@@ -1185,6 +1229,7 @@ bool GfxRenderingAPIDX11::SupportsPointLights() {
 }
 
 void GfxRenderingAPIDX11::SetPointLights(const PointLightConstants& constants) {
+    mPointLightValues = constants;
     if (mPointLightCb == nullptr) {
         D3D11_BUFFER_DESC desc;
         ZeroMemory(&desc, sizeof(desc));
@@ -1524,6 +1569,7 @@ void GfxRenderingAPIDX11::EndShadowMaps() {
     mContext->RSSetViewports(1, &mShadows.old_viewport);
     mContext->RSSetScissorRects(1, &mShadows.old_scissor);
     mContext->RSSetState(mRasterizerState.Get());
+    mLastCull = StaticMeshCull::None;
     mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
     mContext->PSSetConstantBuffers(0, 1, mPerFrameCb.GetAddressOf());
     mContext->PSSetConstantBuffers(5, 1, mShadows.receiver_cb.GetAddressOf());
@@ -1635,6 +1681,8 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             FAILED(mDevice->CreateQuery(&time, frame.shadows_end.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&time, frame.fog_start.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&time, frame.fog_end.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.mirror_start.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.mirror_end.GetAddressOf())) ||
             FAILED(mDevice->CreateQuery(&clock, frame.clock.GetAddressOf()))) {
             return;
         }
@@ -1644,26 +1692,33 @@ void GfxRenderingAPIDX11::StartGpuTimer() {
             return mContext->GetData(query, data, size, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
         };
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock;
-        UINT64 start, end, shadows_start = 0, shadows_end = 0, fog_start = 0, fog_end = 0;
+        UINT64 start, end;
         if (!read(frame.clock.Get(), &clock, sizeof(clock)) || !read(frame.start.Get(), &start, sizeof(start)) ||
-            !read(frame.end.Get(), &end, sizeof(end)) ||
-            (frame.shadows && (!read(frame.shadows_start.Get(), &shadows_start, sizeof(shadows_start)) ||
-                               !read(frame.shadows_end.Get(), &shadows_end, sizeof(shadows_end)))) ||
-            (frame.fog && (!read(frame.fog_start.Get(), &fog_start, sizeof(fog_start)) ||
-                           !read(frame.fog_end.Get(), &fog_end, sizeof(fog_end))))) {
+            !read(frame.end.Get(), &end, sizeof(end))) {
             return; // not known yet, so this frame isn't measured
         }
+        // Not in every frame. None of the parts can be unknown when the end of the frame is known.
+        const auto part = [&read](bool there, ID3D11Query* first, ID3D11Query* last) {
+            UINT64 from = 0, to = 0;
+            return there && read(first, &from, sizeof(from)) && read(last, &to, sizeof(to)) ? to - from : 0;
+        };
+        const UINT64 shadows = part(frame.shadows, frame.shadows_start.Get(), frame.shadows_end.Get());
+        const UINT64 fog = part(frame.fog, frame.fog_start.Get(), frame.fog_end.Get());
+        const UINT64 mirror = part(frame.mirror, frame.mirror_start.Get(), frame.mirror_end.Get());
         frame.pending = false;
         if (!clock.Disjoint && clock.Frequency != 0) {
-            const float to_ms = 1000.0f / (float)clock.Frequency;
-            mGpuTimer.frame_ms += ((float)(end - start) * to_ms - mGpuTimer.frame_ms) * 0.03f;
-            mGpuTimer.shadows_ms += ((float)(shadows_end - shadows_start) * to_ms - mGpuTimer.shadows_ms) * 0.03f;
-            mGpuTimer.fog_ms += ((float)(fog_end - fog_start) * to_ms - mGpuTimer.fog_ms) * 0.03f;
+            const auto smooth = [&clock](float& ms, UINT64 ticks) {
+                ms += ((float)ticks * 1000.0f / (float)clock.Frequency - ms) * 0.03f;
+            };
+            smooth(mGpuTimer.times.frame, end - start);
+            smooth(mGpuTimer.times.shadowMaps, shadows);
+            smooth(mGpuTimer.times.floorFog, fog);
+            smooth(mGpuTimer.times.iceMirror, mirror);
         }
     }
     mContext->Begin(frame.clock.Get());
     mContext->End(frame.start.Get());
-    frame.shadows = frame.fog = false;
+    frame.shadows = frame.fog = frame.mirror = false;
     mGpuTimer.running = true;
 }
 
@@ -1679,10 +1734,8 @@ void GfxRenderingAPIDX11::StopGpuTimer() {
     mGpuTimer.running = false;
 }
 
-void GfxRenderingAPIDX11::GetGpuTimes(float& frame, float& shadow_maps, float& floor_fog) {
-    frame = mGpuTimer.frame_ms;
-    shadow_maps = mGpuTimer.shadows_ms;
-    floor_fog = mGpuTimer.fog_ms;
+void GfxRenderingAPIDX11::GetGpuTimes(GpuTimes& times) {
+    times = mGpuTimer.times;
 }
 
 bool GfxRenderingAPIDX11::SupportsFloorFog() {
@@ -1712,17 +1765,26 @@ void GfxRenderingAPIDX11::DrawFloorFog(const FloorFogDraw& draw) {
     if (timed) {
         mContext->End(timer.fog_start.Get());
     }
-    UINT num_viewports = 1;
-    D3D11_VIEWPORT viewport;
-    mContext->RSGetViewports(&num_viewports, &viewport);
     const TextureData& texture = mTextures[fb.texture_id];
     mFloorFog->Draw(draw, { fb.render_target_view.Get(), fb.depth_stencil_srv.Get(), texture.width, texture.height,
-                            fb.msaa_level, viewport, mRasterizerState.Get() });
+                            fb.msaa_level, mViewport, mRasterizerState.Get() });
 
+    ForgetDrawState();
+    if (timed) {
+        mContext->End(timer.fog_end.Get());
+        timer.fog = true;
+    }
+}
+
+// Back to the picture, after something else has set its own state
+void GfxRenderingAPIDX11::ForgetDrawState() {
+    const FramebufferDX11& fb = mFrameBuffers[mCurrentFramebuffer];
     mContext->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(),
                                  fb.has_depth_buffer ? fb.depth_stencil_view.Get() : nullptr);
-    mContext->RSSetViewports(1, &viewport);
+    mContext->RSSetViewports(1, &mViewport);
+    mContext->RSSetScissorRects(1, &mScissor);
     mContext->RSSetState(mRasterizerState.Get());
+    mLastCull = StaticMeshCull::None;
     mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
     mContext->OMSetBlendState(mLastBlendState.Get(), 0, 0xFFFFFFFF);
     mContext->PSSetConstantBuffers(0, 1, mPerFrameCb.GetAddressOf());
@@ -1734,9 +1796,35 @@ void GfxRenderingAPIDX11::DrawFloorFog(const FloorFogDraw& draw) {
         mLastResourceViews[i] = nullptr;
         mLastSamplerStates[i] = nullptr;
     }
-    if (timed) {
-        mContext->End(timer.fog_end.Get());
-        timer.fog = true;
+}
+
+bool GfxRenderingAPIDX11::StartIceMirror(const IceMirrorDraw& draw) {
+    if (mFeatureLevel < D3D_FEATURE_LEVEL_11_0) {
+        return false;
+    }
+    if (mIceMirror == nullptr) {
+        mIceMirror = std::make_unique<IceMirrorD3D11>(*this);
+    }
+    return mIceMirror->Start(draw);
+}
+
+void GfxRenderingAPIDX11::MirrorNextDraw(StaticMeshCull cull, bool sky, bool only_mirrored) {
+    mMirrorNext = { true, cull, sky, only_mirrored };
+}
+
+void GfxRenderingAPIDX11::LayIceMirror() {
+    if (mRasterizerState == nullptr) {
+        return; // nothing was drawn
+    }
+    auto& timer = mGpuTimer.frames[mGpuTimer.current];
+    if (mGpuTimer.running) {
+        mContext->End(timer.mirror_start.Get());
+    }
+    mIceMirror->Lay();
+    ForgetDrawState();
+    if (mGpuTimer.running) {
+        mContext->End(timer.mirror_end.Get());
+        timer.mirror = true;
     }
 }
 
@@ -1747,19 +1835,20 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
         (constants.sunShadows[1] > 0.0f ? ShaderProgramD3D11::SUN : 0) |
             (constants.sunShadows[2] + constants.sunShadows[3] > 0.0f ? ShaderProgramD3D11::POINTS : 0));
 
+    ID3D11PixelShader* pixel_shader = (shaders->pixel != nullptr ? shaders->pixel : mShaderProgram->pixel_shader).Get();
+
     ApplyDrawState();
     ApplyBlendState();
-    if (cull != StaticMeshCull::None) {
-        // The current rasterizer state with culling added. Made again after ApplyDrawState has replaced that state.
-        auto& state = mCulledRasterizerStates[cull == StaticMeshCull::Back ? 1 : 0];
-        if (state == nullptr) {
-            D3D11_RASTERIZER_DESC desc;
-            mRasterizerState->GetDesc(&desc);
-            desc.CullMode = cull == StaticMeshCull::Back ? D3D11_CULL_BACK : D3D11_CULL_FRONT;
-            ThrowIfFailed(mDevice->CreateRasterizerState(&desc, state.GetAddressOf()));
+    const auto next = std::exchange(mMirrorNext, {});
+    if (next.on) {
+        mIceMirror->KeepMesh(
+            { KindOf(*mShaderProgram, shaders), pixel_shader, mShaderProgram->static_input_layout.Get() }, cull,
+            next.sky, id, constants);
+        if (next.only_mirrored) {
+            return;
         }
-        mContext->RSSetState(state.Get());
     }
+    SetCull(cull);
 
     D3D11_MAPPED_SUBRESOURCE ms;
     ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
@@ -1772,7 +1861,7 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
     mContext->IASetIndexBuffer(mesh.index_buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
     mContext->IASetInputLayout(mShaderProgram->static_input_layout.Get());
     mContext->VSSetShader(shaders->vertex.Get(), 0, 0);
-    mContext->PSSetShader((shaders->pixel != nullptr ? shaders->pixel : mShaderProgram->pixel_shader).Get(), 0, 0);
+    mContext->PSSetShader(pixel_shader, 0, 0);
     if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
         mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1783,9 +1872,6 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
     // DrawTriangles has to set its own vertex buffer and shaders again.
     mLastShaderProgram = nullptr;
     mLastVertexBufferStride = 0;
-    if (cull != StaticMeshCull::None) {
-        mContext->RSSetState(mRasterizerState.Get());
-    }
 }
 
 void GfxRenderingAPIDX11::OnResize() {
@@ -1793,6 +1879,7 @@ void GfxRenderingAPIDX11::OnResize() {
 }
 
 void GfxRenderingAPIDX11::StartFrame() {
+    mPicture++;
     StartGpuTimer();
     // Set per-frame constant buffer
     ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };

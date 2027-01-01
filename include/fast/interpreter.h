@@ -222,6 +222,9 @@ struct LoadedVertex {
     float u, v;
     struct RGBA color;
     uint8_t clip_rej;
+    bool mirrored; // the camera of the scene sees it, and the floor shows a mirror image. Only then these two are set
+    uint8_t mirror_rej;
+    float mirror[3]; // x, y and w in the mirror image
     bool in_sun;     // the shadows of the sun or moon can fall on it
     uint32_t lights; // which of the point lights reach it, as bits
     struct {
@@ -585,6 +588,8 @@ class Interpreter {
     // if the run has to go through GfxSpVertex and GfxSpTri1.
     bool DrawStaticRun(F3DGfx** cmd);
     void DrawFloorFog(size_t area);
+    void StartIceMirror();
+    void LayIceMirror();
     // For comparing both ways. Games switch it per draw with G_EX_STATIC_GEOMETRY instead.
     void SetStaticGeometryEnabled(bool enabled);
     size_t StaticRunCount() const {
@@ -636,6 +641,16 @@ class Interpreter {
     float mShadowStrength = 0;
     bool mRecordShadows = false;         // the sun, the moon or a point light casts shadows in this frame
     float mShadowViewProjection[4][4]{}; // of the camera that the shadow maps are made for
+    struct {
+        bool on = false; // from ICE_MIRROR_START to the end of the frame
+        float viewProjection[4][4];
+        float floor;            // height of the mirror
+        float height[4], up[4]; // see IceMirrorDraw, but for places as in LoadedVertex
+        bool sky = true;        // nothing solid has been drawn yet
+    } mMirror;
+    bool IsMirrored() const;
+    StaticMeshCull CullMode() const;
+    void MirrorNextDraw(StaticMeshCull cull, bool onlyMirrored);
     std::vector<ShadowCaster> mShadowCasters, mLastShadowCasters;
     MovingShadowCasters mMovingShadows, mLastMovingShadows;
     struct Bounds {
@@ -695,6 +710,9 @@ class Interpreter {
     uint8_t mBufShadeInputs = 0; // the same; 0 = plain DrawTriangles
     bool mBufSun = false;
     uint32_t mBufLights = 0;
+    // Whether they also show in the mirror image on the floor, and which of them the graphics card has to leave out
+    // then
+    std::optional<StaticMeshCull> mBufMirrored;
     size_t mBufVboNumTris{};
     GfxWindowBackend* mWapi = nullptr;
     GfxRenderingAPI* mRapi = nullptr;
