@@ -233,13 +233,22 @@ void FloorFogD3D11::Upload(const Constants& constants) {
     mContext->Unmap(mConstants.Get(), 0);
 }
 
-// maps: for t0 and on
+// maps: for t0 and on. part: of the target, nullptr = all of it
 void FloorFogD3D11::Run(ID3D11PixelShader* shader, const Map& target,
-                        std::initializer_list<ID3D11ShaderResourceView*> maps) {
+                        std::initializer_list<ID3D11ShaderResourceView*> maps, const Part* part) {
     ID3D11ShaderResourceView* const none[6] = {};
     mContext->PSSetShaderResources(0, ARRAYSIZE(none), none); // One of them may be the target
     mContext->OMSetRenderTargets(1, target.target.GetAddressOf(), nullptr);
-    const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (float)target.width, (float)target.height, 0.0f, 1.0f };
+    D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (float)target.width, (float)target.height, 0.0f, 1.0f };
+    if (part != nullptr) {
+        const float left = (float)std::max(part->left, 0), top = (float)std::max(part->top, 0);
+        viewport = { left,
+                     top,
+                     std::min((float)part->right, viewport.Width) - left,
+                     std::min((float)part->bottom, viewport.Height) - top,
+                     0.0f,
+                     1.0f };
+    }
     mContext->RSSetViewports(1, &viewport);
     mContext->PSSetShaderResources(0, (UINT)maps.size(), maps.begin());
     mContext->PSSetShader(shader, nullptr, 0);
@@ -391,13 +400,29 @@ void FloorFogD3D11::Draw(const FloorFogDraw& draw, const Picture& picture) {
     mContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
 
     Stir(draw, constants);
+    const float* seen = draw.part;
+    if (seen[0] >= seen[2] || seen[1] >= seen[3]) {
+        return;
+    }
+    // Every pass looks some pixels further than the one after it.
+    const auto& view = picture.view;
+    const auto edge = [](float start, float size, float share, float more) {
+        return (int)std::floor(start + size * share + more);
+    };
+    const Part full = { edge(view.TopLeftX, view.Width, seen[0], 0.0f), edge(view.TopLeftY, view.Height, seen[1], 0.0f),
+                        edge(view.TopLeftX, view.Width, seen[2], 1.0f),
+                        edge(view.TopLeftY, view.Height, seen[3], 1.0f) };
+    const auto half = [&full](int more) {
+        return Part{ full.left / 2 - more, full.top / 2 - more, full.right / 2 + 1 + more, full.bottom / 2 + 1 + more };
+    };
+    const Part smoothed = half(2), marched = half(5);
     Upload(constants);
     ID3D11ShaderResourceView* half_depth = mHalfDepth.view.Get();
-    Run(depth_shaders.depth.Get(), mHalfDepth, { picture.depth });
+    Run(depth_shaders.depth.Get(), mHalfDepth, { picture.depth }, &marched);
     Run(mShaders[MARCH].Get(), mHalfFog[0],
-        { nullptr, half_depth, mFog.now.view.Get(), mGrounds[draw.area].view.Get(), mNoise.Get() });
-    Run(mShaders[SMOOTH].Get(), mHalfFog[1],
-        { nullptr, half_depth, nullptr, nullptr, nullptr, mHalfFog[0].view.Get() });
+        { nullptr, half_depth, mFog.now.view.Get(), mGrounds[draw.area].view.Get(), mNoise.Get() }, &marched);
+    Run(mShaders[SMOOTH].Get(), mHalfFog[1], { nullptr, half_depth, nullptr, nullptr, nullptr, mHalfFog[0].view.Get() },
+        &smoothed);
 
     mContext->OMSetBlendState(mBlend.Get(), nullptr, 0xFFFFFFFF);
     mContext->RSSetState(picture.rasterizer);
@@ -406,7 +431,7 @@ void FloorFogD3D11::Draw(const FloorFogDraw& draw, const Picture& picture) {
     target.width = picture.width;
     target.height = picture.height;
     Run(depth_shaders.blend.Get(), target,
-        { picture.depth, half_depth, nullptr, nullptr, nullptr, mHalfFog[1].view.Get() });
+        { picture.depth, half_depth, nullptr, nullptr, nullptr, mHalfFog[1].view.Get() }, &full);
     ID3D11ShaderResourceView* const none[6] = {};
     mContext->PSSetShaderResources(0, ARRAYSIZE(none), none);
 }

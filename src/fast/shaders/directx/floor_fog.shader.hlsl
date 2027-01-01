@@ -133,7 +133,7 @@ float DepthAt(int2 at, uint number) {
 }
 #endif
 Texture2D<float> half_depth : register(t1);
-Texture2D<float2> ground : register(t3); // height of the floor, whether fog may lie there
+Texture2D<float2> ground : register(t3); // height of the floor, how much fog may lie there, 0 to 1
 Texture3D<float2> noise : register(t4);  // x = large billows, y = fine wisps
 Texture2D<float4> fog_picture : register(t5);
 
@@ -188,10 +188,12 @@ float4 PSMarch(float4 position : SV_POSITION) : SV_TARGET {
             float3 w = float3(at.x - fog.z, h * 1.5, at.z - fog.w);
             float big = noise.SampleLevel(around, w * 0.0021 + time * float3(0.010, 0.006, -0.007), 0).x;
             float fine = noise.SampleLevel(around, w * 0.0078 + time * float3(-0.021, -0.018, 0.016), 0).y;
-            float high = layer.z * (0.30 + 1.15 * big + 0.45 * fog.y) * (1.0 - 0.8 * fog.x);
+            // Where it ends it gets lower and falls apart into wisps.
+            float less = 1.0 - floor_here.y;
+            float high = layer.z * (0.30 + 1.15 * big + 0.45 * fog.y) * (1.0 - 0.8 * fog.x) * (1.0 - 0.7 * less);
             float k = saturate(1.0 - h / high);
-            float thick = saturate(k * (1.5 + fog.y * 0.5) - fine * (1.05 - k * 0.5)) * (1.0 - 0.88 * fog.x) *
-                          smoothstep(0.0, 0.5, floor_here.y);
+            float thick = saturate(k * (1.5 + fog.y * 0.5) - fine * (1.05 - k * 0.5) - less * (0.25 + 0.5 * big)) *
+                          (1.0 - 0.88 * fog.x) * floor_here.y;
             [branch] if (thick > 0.0) {
                 float bright = saturate(h / layer.z * 0.55 + fine * 0.95 - 0.1 + fog.y * 0.15);
                 float3 lit = lerp(deep.rgb, pale.rgb, bright);

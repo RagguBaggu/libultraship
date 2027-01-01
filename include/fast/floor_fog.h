@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FLOOR_FOG_AREAS 4    // so many of them at the same time, also in different rooms: Link sees two at a door
+#define FLOOR_FOG_AREAS 16   // so many of them at the same time, also in different rooms: Link sees two at a door
 #define FLOOR_FOG_CELLS 128  // the floor is known on a grid of so many cells across and along
 #define FLOOR_FOG_BODIES 12  // so many things can stir it
 #define FLOOR_FOG_LAMPS 8    // so many torches and other lights shine on it
@@ -51,7 +51,7 @@ typedef struct FloorFogBody {
     float touch; // how much of it is in the fog, 0 to 1
 } FloorFogBody;
 
-// For every cell, x first: the height of the floor, and how much the fog may lie there, 0 to 1.
+// For every cell, x first: the height of the floor, and how much of the fog lies there, 0 to 1.
 void gfx_floor_fog_set_ground(int32_t area, const float (*cells)[2]);
 void gfx_floor_fog_set_area(int32_t area, const FloorFogArea* fog);
 // seconds: the time in the game, which stands still while the game does. x and z: where Link is.
@@ -80,6 +80,7 @@ struct FloorFogDraw {
     // -1 to 1, up and to the right
     float toWorld[4][4];
     float eye[3];
+    float part[4]; // of the view where it can be seen, 0 to 1: left, top, right, bottom
     int numLamps;
     float lamps[FLOOR_FOG_LAMPS][4];      // place and reach
     float lampColors[FLOOR_FOG_LAMPS][3]; // 1 = about a torch

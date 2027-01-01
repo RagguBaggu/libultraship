@@ -45,6 +45,9 @@ class FloorFogD3D11 {
         ComPtr<ID3D11ShaderResourceView> view;
         uint32_t width = 0, height = 0;
     };
+    struct Part { // in pixels
+        int left, top, right, bottom;
+    };
     // Two maps: one is drawn from what the other one holds.
     struct Maps {
         Map now, next;
@@ -63,7 +66,8 @@ class FloorFogD3D11 {
     ComPtr<ID3D11PixelShader> MakePixelShader(const std::string& source, const char* entry);
     void Prepare();
     DepthShaders& GetDepthShaders(uint32_t samples);
-    void Run(ID3D11PixelShader* shader, const Map& target, std::initializer_list<ID3D11ShaderResourceView*> maps);
+    void Run(ID3D11PixelShader* shader, const Map& target, std::initializer_list<ID3D11ShaderResourceView*> maps,
+             const Part* part = nullptr);
     void Upload(const Constants& constants);
     void Stir(const FloorFogDraw& draw, Constants& constants);
     void Step(Constants& constants);

@@ -1822,8 +1822,8 @@ void GfxRenderingAPIDX11::DrawFloorFog(const FloorFogDraw& draw) {
     }
 
     auto& timer = mGpuTimer.frames[mGpuTimer.current];
-    const bool timed = mGpuTimer.running && !timer.fog; // the first of several
-    if (timed) {
+    const bool timed = mGpuTimer.running;
+    if (timed && !timer.fog) { // from the first one to the last one
         mContext->End(timer.fog_start.Get());
     }
     const TextureData& texture = mTextures[fb.texture_id];

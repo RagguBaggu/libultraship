@@ -5138,6 +5138,30 @@ void Interpreter::DrawFloorFog(size_t area) {
     for (int i = 0; i < 3; i++) {
         draw.eye[i] = inverse[2][i] / inverse[2][3];
     }
+    // Small fogs only cost what they cover.
+    draw.part[0] = draw.part[1] = 1.0f;
+    draw.part[2] = draw.part[3] = 0.0f;
+    for (int corner = 0; corner < 8; corner++) {
+        const float at[4] = { fog.x + (corner & 1 ? fog.width : 0.0f),
+                              corner & 2 ? fog.highest + fog.height * 1.5f : fog.lowest - 2.0f,
+                              fog.z + (corner & 4 ? fog.depth : 0.0f), 1.0f };
+        float seen[4] = {};
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                seen[j] += at[i] * mRsp->P_matrix[i][j];
+            }
+        }
+        if (seen[3] < 1.0f) { // beside or behind the camera
+            draw.part[0] = draw.part[1] = 0.0f;
+            draw.part[2] = draw.part[3] = 1.0f;
+            break;
+        }
+        const float place[2] = { 0.5f + 0.5f * aspect * seen[0] / seen[3], 0.5f - 0.5f * seen[1] / seen[3] };
+        for (int i = 0; i < 2; i++) {
+            draw.part[i] = std::clamp(place[i], 0.0f, draw.part[i]);
+            draw.part[i + 2] = std::clamp(place[i], draw.part[i + 2], 1.0f);
+        }
+    }
     // As bright as a white floor with the light that rooms usually have painted on them
     RGBA painted = { 128, 128, 128, 255 };
     AdjustPaintedLight(painted, true);
