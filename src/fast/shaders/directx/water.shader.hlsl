@@ -15,12 +15,15 @@ cbuffer WaterCB : register(b0) {
     float4 size; // from pixels of the picture to a place in the image; in the picture z = size.z * w + size.w
     float4 look; // strength, how much the ripples bend, seconds, height of the view in pixels
     float4 fog;  // how it grows with the depth, and from where
+    float4 waves_at; // 1 / size of the map or 0 for no waves; its middle, x and z; whether there is a mirror image
+    float4 light;    // color of the light in the scene
 }
 
 Texture2D<float4> image : register(t0);
 Texture2D<float> image_near : register(t1); // see PSNear in ice_mirror.shader.hlsl
 Texture2D<float4> noise : register(t2);     // slopes in the first two channels
 Texture2DMS<float> image_depth : register(t3);
+Texture2D<float4> waves : register(t4); // see PSSlopes in waves.shader.hlsl
 
 SamplerState around : register(s0); // repeats
 SamplerState within : register(s1); // stops at the edge
@@ -44,6 +47,7 @@ Water VSMain(float3 world : PLACE, float4 ripples : RIPPLES, float4 normal : NOR
 }
 
 static const float NEAR = 16.0; // as in PSNear
+static const float3 TO_LIGHT = float3(0.45, 0.78, 0.43);
 static const float FAR = 30000.0;
 
 // In the image everything is upside down, on the other side of its mirror.
@@ -129,6 +133,16 @@ float2 Ripples(float2 a, float2 b) {
     return fine * lerp(0.45, 1.55, smoothstep(0.35, 0.65, wind)) + wide;
 }
 
+// Slopes of the waves along x and z, and how much they bulge
+float3 WavesAt(float2 world) {
+    float2 at = world * waves_at.x, along_x = ddx(at), along_y = ddy(at);
+    float2 away = abs(world - waves_at.yz) * waves_at.x * 2.0;
+    [branch] if (waves_at.x == 0.0 || max(away.x, away.y) > 0.97) {
+        return 0.0;
+    }
+    return waves.SampleGrad(around, at, along_x, along_y).xyz;
+}
+
 float4 PSMain(Water water) : SV_TARGET {
     float3 see = water.world - eye.xyz;
     float reach = length(see);
@@ -139,8 +153,18 @@ float4 PSMain(Water water) : SV_TARGET {
         discard;
     }
 
+    float3 wave = WavesAt(water.world.xz);
+    float3 waved = normalize(up - float3(wave.x, 0.0, wave.y));
+    // Seen from here, the side towards the light is brighter, and the other one darker.
+    float shade = (dot(waved, TO_LIGHT) - dot(up, TO_LIGHT)) * water.normal.w;
+    float crest = smoothstep(0.03, 0.3, wave.z) * water.normal.w;
+    float4 lit = float4(light.rgb * (max(shade, 0.0) * 0.7 + crest * 0.16), max(-shade, 0.0) * 0.6);
+    [branch] if (waves_at.w == 0.0) {
+        return lit;
+    }
+
     float2 ripple = Ripples(water.ripples.xy, water.ripples.zw);
-    float3 bent = normalize(up + float3(ripple.x, 0.0, ripple.y) * look.y * 2.0);
+    float3 bent = normalize(waved + float3(ripple.x, 0.0, ripple.y) * look.y * 2.0);
 
     // What a smooth surface would show, and how far away that is
     float3 on = reflect(see, up);
@@ -172,5 +196,5 @@ float4 PSMain(Water water) : SV_TARGET {
     }
     strength = saturate(strength);
     // The water keeps some of its own color where it reflects something dark, such as a rock face
-    return float4(color * strength, strength * 0.75);
+    return lit + float4(color * strength * (1.0 - lit.a), strength * 0.75 * (1.0 - lit.a));
 }

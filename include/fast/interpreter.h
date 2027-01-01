@@ -604,6 +604,7 @@ class Interpreter {
     void StartIceMirror();
     void LayIceMirror();
     void LayWater();
+    void DrawWaterDrops();
     // For comparing both ways. Games switch it per draw with G_EX_STATIC_GEOMETRY instead.
     void SetStaticGeometryEnabled(bool enabled);
     size_t StaticRunCount() const {

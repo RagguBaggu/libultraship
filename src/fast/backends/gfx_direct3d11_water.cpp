@@ -37,9 +37,19 @@ struct WaterD3D11::WaterConstants {
     float size[4];
     float look[4];
     float fog[4];
+    float waves[4];
+    float light[4];
 };
 
-WaterD3D11::WaterD3D11(GfxRenderingAPIDX11& api) : mApi(api) {
+// WaterTexturesCB in shaders/directx/default.shader.hlsl
+struct WaterTextureConstants {
+    int32_t moved[2][4]; // [0][2]: whether the pattern is hidden, [0][3]: whether there are waves
+    float toWorld[4][4];
+    float view[4];
+    float waves[4];
+};
+
+WaterD3D11::WaterD3D11(GfxRenderingAPIDX11& api) : mApi(api), mWaves(api) {
     MakeStates();
     CompileShaders();
 }
@@ -249,6 +259,10 @@ bool WaterD3D11::DrawOpaque() {
 }
 
 void WaterD3D11::DrawNow(const WaterDraw& draw) {
+    // Before anything of this is set
+    mWaves.Update();
+    ID3D11ShaderResourceView* const waves = mWaves.Map();
+
     // What belongs to the same height is counted together.
     mHeights.clear();
     for (std::vector<WaterCorner>& group : mGroups) {
@@ -298,6 +312,11 @@ void WaterD3D11::DrawNow(const WaterDraw& draw) {
     memcpy(constants.size, size, sizeof(size));
     memcpy(constants.look, look, sizeof(look));
     memcpy(constants.fog, fog, sizeof(fog));
+    const WaterWaves& moving = gWaterWaves.waves;
+    const float place[4] = { waves != nullptr ? 1.0f / WAVE_REACH : 0.0f, moving.x, moving.z, image ? 1.0f : 0.0f };
+    memcpy(constants.waves, place, sizeof(place));
+    std::copy_n(moving.light, 3, constants.light);
+    constants.light[3] = 0.0f;
     mApi.UploadBuffer(mConstants.Get(), &constants, sizeof(constants));
 
     if (const float bias = mApi.DecalDepthBias(); mRasterizer == nullptr || bias != mBias) {
@@ -309,8 +328,9 @@ void WaterD3D11::DrawNow(const WaterDraw& draw) {
         desc.ScissorEnable = true;
         ThrowIfFailed(mApi.mDevice->CreateRasterizerState(&desc, mRasterizer.ReleaseAndGetAddressOf()));
     }
-    // Without an image nothing is drawn, only counted.
-    context->OMSetRenderTargets(image ? 1 : 0, image ? fb.render_target_view.GetAddressOf() : nullptr,
+    // Without an image and without waves nothing is drawn, only counted.
+    const bool drawn = image || waves != nullptr;
+    context->OMSetRenderTargets(drawn ? 1 : 0, drawn ? fb.render_target_view.GetAddressOf() : nullptr,
                                 fb.depth_stencil_view.Get());
     context->RSSetViewports(1, &viewport);
     context->RSSetScissorRects(1, &mApi.mScissor);
@@ -321,15 +341,18 @@ void WaterD3D11::DrawNow(const WaterDraw& draw) {
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
     // The register is free in the other vertex shaders.
     context->VSSetConstantBuffers(7, 1, mConstants.GetAddressOf());
-    ID3D11ShaderResourceView* const none[4] = {};
-    if (image) {
-        ID3D11ShaderResourceView* const maps[4] = { mirror->mImageView.Get(), mirror->mNearView.Get(),
-                                                    mirror->mNoise.Get(), mirror->mDepthView.Get() };
-        ID3D11SamplerState* const samplers[2] = { mRippleSampler.Get(), mirror->mSamplers[1].Get() };
+    ID3D11ShaderResourceView* const none[5] = {};
+    if (drawn) {
+        ID3D11ShaderResourceView* const maps[5] = { image ? mirror->mImageView.Get() : nullptr,
+                                                    image ? mirror->mNearView.Get() : nullptr,
+                                                    image ? mirror->mNoise.Get() : nullptr,
+                                                    image ? mirror->mDepthView.Get() : nullptr, waves };
+        ID3D11SamplerState* const samplers[2] = { mRippleSampler.Get(),
+                                                  image ? mirror->mSamplers[1].Get() : mRippleSampler.Get() };
         context->OMSetBlendState(mBlend.Get(), nullptr, 0xFFFFFFFF);
         context->PSSetShader(mPixelShader.Get(), nullptr, 0);
         context->PSSetConstantBuffers(0, 1, mConstants.GetAddressOf());
-        context->PSSetShaderResources(0, 4, maps);
+        context->PSSetShaderResources(0, 5, maps);
         context->PSSetSamplers(0, 2, samplers);
     } else {
         context->PSSetShader(nullptr, nullptr, 0);
@@ -359,9 +382,16 @@ void WaterD3D11::DrawNow(const WaterDraw& draw) {
             context->End(count->query.Get());
         }
     }
-    if (image) {
-        context->PSSetShaderResources(0, 4, none);
+    if (drawn) {
+        context->PSSetShaderResources(0, 5, none);
     }
+    if (mWaves.IsReady()) {
+        gWaterWaves.heights.insert(gWaterWaves.heights.end(), mHeights.begin(), mHeights.end());
+    }
+}
+
+bool WaterD3D11::DrawDrops() {
+    return mPicture == mApi.mPicture && mWaves.DrawDrops(mView);
 }
 
 // ---- The textures of the water itself -----------------------------------------------------------------------------
@@ -369,10 +399,22 @@ void WaterD3D11::DrawNow(const WaterDraw& draw) {
 void WaterD3D11::SetTextures(const WaterTextures& textures) {
     ID3D11Device* device = mApi.mDevice.Get();
     ID3D11DeviceContext* context = mApi.mContext.Get();
-    // WaterTexturesCB in shaders/directx/default.shader.hlsl
-    int32_t constants[2][4]{};
+    WaterTextureConstants constants = {};
     for (int t = 0; t < 2; t++) {
-        std::copy_n(textures.moved[t], 2, constants[t]);
+        std::copy_n(textures.moved[t], 2, constants.moved[t]);
+    }
+    // The first water of a picture shows the waves of the one before, which nobody can see.
+    ID3D11ShaderResourceView* const waves = mPicture == mApi.mPicture ? mWaves.Map() : nullptr;
+    if (waves != nullptr) {
+        const D3D11_VIEWPORT& viewport = mApi.mViewport;
+        constants.moved[0][3] = 1;
+        memcpy(constants.toWorld, mView.toWorld, sizeof(constants.toWorld));
+        const float view[4] = { viewport.TopLeftX, viewport.TopLeftY, 1.0f / viewport.Width, 1.0f / viewport.Height };
+        const float place[4] = { 1.0f / WAVE_REACH, gWaterWaves.waves.x, gWaterWaves.waves.z, 0.0f };
+        memcpy(constants.view, view, sizeof(view));
+        memcpy(constants.waves, place, sizeof(place));
+        context->PSSetShaderResources(10, 1, &waves);
+        context->PSSetSamplers(10, 1, mRippleSampler.GetAddressOf());
     }
     if (mTextureConstants == nullptr) {
         D3D11_BUFFER_DESC desc = {};
@@ -382,7 +424,7 @@ void WaterD3D11::SetTextures(const WaterTextures& textures) {
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         ThrowIfFailed(device->CreateBuffer(&desc, nullptr, mTextureConstants.GetAddressOf()));
     }
-    mApi.UploadBuffer(mTextureConstants.Get(), constants, sizeof(constants));
+    mApi.UploadBuffer(mTextureConstants.Get(), &constants, sizeof(constants));
     context->PSSetConstantBuffers(7, 1, mTextureConstants.GetAddressOf());
 
     std::erase_if(mSmooth,

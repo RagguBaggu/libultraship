@@ -364,7 +364,32 @@ float4 tex2D3PointFilter(in Texture2D tex, in SamplerState tSampler, in float2 t
 // were cut out at random places. The pieces lie on a grid of triangles, about half as large as the texture, and move
 // with it.
 cbuffer WaterTexturesCB : register(b7) {
-    int4 water_moved[2]; // see WaterTextures
+    int4 water_moved[2]; // see WaterTextures; [0].w = whether there are waves
+    float4 water_to_world[4]; // see IceMirrorDraw
+    float4 water_view;  // left and top of the view in the picture, 1 / width and 1 / height, in pixels
+    float4 water_waves; // 1 / size of the map of the waves, and its middle, x and z
+}
+Texture2D<float4> water_slopes : register(t10); // see PSSlopes in waves.shader.hlsl
+SamplerState water_repeats : register(s10);
+
+// How far waves shift what is painted on the water or shows through it, in units of the world. along_x and along_y:
+// how the place on the water changes from pixel to pixel.
+float2 WaveShift(float4 pixel, out float2 along_x, out float2 along_y) {
+    float4 at = float4((pixel.xy - water_view.xy) * water_view.zw * float2(2.0, -2.0) + float2(-1.0, 1.0), pixel.z, 1.0);
+    float2 world = float2(dot(at, water_to_world[0]), dot(at, water_to_world[2])) / dot(at, water_to_world[3]);
+    along_x = ddx(world);
+    along_y = ddy(world);
+    float2 away = abs(world - water_waves.yz) * water_waves.x * 2.0;
+    float2 slope = water_slopes.SampleGrad(water_repeats, world * water_waves.x, along_x * water_waves.x,
+                                           along_y * water_waves.x).xy;
+    return max(away.x, away.y) < 0.97 ? slope * 16.0 : 0.0;
+}
+
+// The same shift for texture coordinates that change like this from pixel to pixel
+float2 OnTexture(float2 shift, float2 along_x, float2 along_y, float2 at_x, float2 at_y) {
+    float area = along_x.x * along_y.y - along_y.x * along_x.y;
+    float2 pixels = float2(shift.x * along_y.y - shift.y * along_y.x, shift.y * along_x.x - shift.x * along_x.y);
+    return abs(area) < 0.000001 ? 0.0 : (at_x * pixels.x + at_y * pixels.y) / area;
 }
 
 float2 RandomPlace(int2 number) {
@@ -376,9 +401,11 @@ float2 RandomPlace(int2 number) {
     return float2(b & 0xFFFF, b >> 16) / 65536.0;
 }
 
-float4 VariedTexture(Texture2D tex, SamplerState repeats, float2 at, int2 moved) {
+float4 VariedTexture(Texture2D tex, SamplerState repeats, float2 at, int2 moved, float2 shift, float2 world_x,
+                     float2 world_y) {
     float2 along_x = ddx(at);
     float2 along_y = ddy(at);
+    at += OnTexture(shift, world_x, world_y, along_x, along_y);
     // The way back by whole repeats doesn't change the texture, but the grid would jump. As a whole number it stays exact.
     float2 grid = float2(at.x, at.x + at.y);
     float2 corner = floor(grid);
@@ -617,6 +644,12 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
             input.input@{i + 1}.rgb += static_mesh[@{19 + i}].rgb * change;
         @end
     @end
+    @if(o_water)
+        float2 wave_shift = 0.0, wave_x = 0.0, wave_y = 0.0;
+        [branch] if (water_moved[0].w != 0) {
+            wave_shift = WaveShift(screenSpace, wave_x, wave_y);
+        }
+    @end
     @for(i in 0..2)
         @if(o_textures[i])
             float2 tc@{i} = input.uv@{i};
@@ -635,7 +668,7 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
             @end
 
             @if(o_water && !s && !t && !o_masks[i])
-                float4 texVal@{i} = VariedTexture(g_texture@{i}, g_sampler@{i}, tc@{i}, water_moved[@{i}].xy);
+                float4 texVal@{i} = VariedTexture(g_texture@{i}, g_sampler@{i}, tc@{i}, water_moved[@{i}].xy, wave_shift, wave_x, wave_y);
             @elseif(o_three_point_filtering)
                 float4 texVal@{i};
                 if (textures[@{i}].linear_filtering) {

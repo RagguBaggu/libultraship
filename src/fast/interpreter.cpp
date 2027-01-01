@@ -5089,6 +5089,11 @@ static bool ShowsReflections() {
     return !sWater.areas.empty() && sWater.look.strength > 0.0f;
 }
 
+// Whether anything is laid over the water
+static bool CoversWater() {
+    return ShowsReflections() || (!sWater.areas.empty() && gWaterWaves.on);
+}
+
 // When the camera of the scene is set, before anything is drawn
 void Interpreter::StartIceMirror() {
     Flush();
@@ -5140,7 +5145,11 @@ void Interpreter::StartIceMirror() {
         mWaterMaterials.clear();
     }
     // The image is for the ice, if there is any. The water shows the same one then.
-    const std::optional<float> water = ShowsReflections() ? mRapi->StartWater(draw) : std::nullopt;
+    gWaterWaves.StartPicture();
+    std::optional<float> water = CoversWater() ? mRapi->StartWater(draw) : std::nullopt;
+    if (!ShowsReflections()) {
+        water.reset();
+    }
     if (sIceMirror.has_value() && draw.eye[1] >= sIceMirror->y + 1.0f) {
         draw.mirror = *sIceMirror;
         draw.cut = ICE_MIRROR_CUT;
@@ -5554,7 +5563,7 @@ bool Interpreter::KeepWaterTriangle(const LoadedVertex* const v[3], bool visible
     for (int i = 0; i < 3; i++) {
         toEye += (mMirror.eye[i] - at[0][i]) * normal[i];
     }
-    if (!visible || toEye <= 0.0f || !ShowsReflections()) {
+    if (!visible || toEye <= 0.0f || !CoversWater()) {
         return true;
     }
     if (mWater.corners.empty()) {
@@ -5575,12 +5584,21 @@ bool Interpreter::KeepWaterTriangle(const LoadedVertex* const v[3], bool visible
 
 // Everything solid is drawn, but nothing see-through.
 void Interpreter::LayWater() {
-    if (!mMirror.scene || mFbActive || !ShowsReflections()) {
+    if (!mMirror.scene || mFbActive || !CoversWater()) {
         return;
     }
     Flush();
     ApplyViewportAndScissor();
     mRapi->DrawOpaqueWater();
+}
+
+void Interpreter::DrawWaterDrops() {
+    if (!mMirror.scene || mFbActive || gWaterWaves.drops.empty()) {
+        return;
+    }
+    Flush();
+    ApplyViewportAndScissor();
+    mRapi->DrawWaterDrops();
 }
 
 // The triangle state has to be prepared.
@@ -5845,7 +5863,7 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
             }
             mRapi->DrawStaticMesh(run.mesh, constants, CullMode());
         }
-        if (visible && in_scene && !run.water.empty() && ShowsReflections()) {
+        if (visible && in_scene && !run.water.empty() && CoversWater()) {
             DrawWaterOfRun(run);
         }
     }
@@ -6381,6 +6399,8 @@ bool gfx_ice_mirror_handler_custom(F3DGfx** cmd0) {
         mInstance.lock()->StartIceMirror();
     } else if ((*cmd0)->words.w1 == ICE_MIRROR_WATER) {
         mInstance.lock()->LayWater();
+    } else if ((*cmd0)->words.w1 == ICE_MIRROR_DROPS) {
+        mInstance.lock()->DrawWaterDrops();
     } else {
         mInstance.lock()->LayIceMirror();
     }

@@ -182,6 +182,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void DrawWater(const WaterDraw& draw) override;
     void VaryNextDraw(const WaterTextures& textures) override;
     void DrawOpaqueWater() override;
+    void DrawWaterDrops() override;
     void GetGpuTimes(GpuTimes& times) override;
     void DrawShadowMaps(const ShadowConstants& constants,
                         const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
@@ -223,6 +224,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
   private:
     friend class IceMirrorD3D11;
     friend class WaterD3D11;
+    friend class WavesD3D11;
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
     float DecalDepthBias() const;

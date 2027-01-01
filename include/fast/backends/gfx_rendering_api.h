@@ -12,6 +12,7 @@
 #include "fast/floor_fog.h"
 #include "fast/ice_mirror.h"
 #include "fast/water.h"
+#include "fast/water_waves.h"
 
 namespace Fast {
 struct ShaderProgram;
@@ -325,6 +326,9 @@ class GfxRenderingAPI {
     }
     // The next draw is water and shouldn't show how its textures repeat.
     virtual void VaryNextDraw(const WaterTextures& textures) {
+    }
+    // The drops of splashes, see fast/water_waves.h
+    virtual void DrawWaterDrops() {
     }
     // Everything solid has been drawn, so opaque water can get its reflections, too.
     virtual void DrawOpaqueWater() {

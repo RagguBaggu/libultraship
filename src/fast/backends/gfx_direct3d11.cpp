@@ -1912,6 +1912,12 @@ void GfxRenderingAPIDX11::DrawOpaqueWater() {
     }
 }
 
+void GfxRenderingAPIDX11::DrawWaterDrops() {
+    if (mWater != nullptr) {
+        TimeMirror([this]() { return mWater->DrawDrops(); });
+    }
+}
+
 void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
     const StaticMeshD3D11& mesh = mStaticMeshes.at(id);
     const ExtraShadersD3D11* shaders = GetStaticShaders(

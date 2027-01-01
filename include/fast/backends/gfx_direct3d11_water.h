@@ -13,6 +13,7 @@
 
 #include "fast/ice_mirror.h"
 #include "fast/water.h"
+#include "gfx_direct3d11_waves.h"
 
 namespace Fast {
 
@@ -34,6 +35,8 @@ class WaterD3D11 {
     // For a draw whose pixel shader is of the kind WATER: sets its constants, and textures and samplers that are smooth
     // in the distance, too
     void SetTextures(const WaterTextures& textures);
+    // The drops of splashes. The state is changed if this returns true.
+    bool DrawDrops();
 
   private:
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -64,6 +67,7 @@ class WaterD3D11 {
     UINT Put(const std::vector<WaterCorner>& corners);
 
     GfxRenderingAPIDX11& mApi;
+    WavesD3D11 mWaves;
     IceMirrorDraw mView;
     uint64_t mPicture = 0; // the one that mView belongs to
 
