@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <vector>
 #include <array>
+#include <chrono>
 #include <utility>
 #include <stack>
 #include <string>
@@ -221,6 +222,15 @@ struct LoadedVertex {
     float u, v;
     struct RGBA color;
     uint8_t clip_rej;
+    bool in_sun;     // the shadows of the sun or moon can fall on it
+    uint32_t lights; // which of the point lights reach it, as bits
+    struct {
+        float world[3];  // only while something casts shadows or point lights shine
+        float sun[3];    // what the colour loses in the shadow of the sun, 0 to 1
+        float shade[3];  // these three only while point lights shine: the colour without them,
+        float lamps[3];  // what the game's own point lights add to it, 0 to 1,
+        float facing[3]; // and the normal in the world, or 0 if the renderer has to find it itself
+    } lit;               // the values of ShadowedTriangles
 };
 
 struct RawTexMetadata {
@@ -346,6 +356,7 @@ struct ColorCombiner {
     uint64_t shader_id0;
     uint64_t shader_id1;
     bool usedTextures[2];
+    int8_t alphaTexture; // the one that decides where a shape is see-through, -1 = none
     struct ShaderProgram* prg[16];
     uint8_t shader_input_mapping[2][7];
 };
@@ -379,7 +390,8 @@ struct TriState {
     bool per_triangle_input; // a shader input depends on the triangle, not only on the vertex
     bool usedTextures[2];
     uint8_t numInputs;
-    uint32_t tm; // which textures clamp in the shader: bit 2 * texture for s, + 1 for t
+    uint8_t shade_inputs; // which of them are the vertex colour, as bits
+    uint32_t tm;          // which textures clamp in the shader: bit 2 * texture for s, + 1 for t
     // The size of the loaded texture, and with a 2 that of the tile.
     uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
     uint32_t effective_tile[2];
@@ -401,11 +413,12 @@ struct PackedVertex {
 
 // A run of vertex loads and triangles from a display list under G_EX_STATIC_GEOMETRY, kept on the graphics card.
 struct StaticRun {
-    uint32_t mesh = 0;           // 0: not suitable, goes through GfxSpVertex and GfxSpTri1
-    const F3DGfx* end = nullptr; // the first command after the run
-    float lo[3], hi[3];          // model space bounds
+    uint32_t mesh = 0;                                     // 0: not suitable, goes through GfxSpVertex and GfxSpTri1
+    const F3DGfx* end = nullptr;                           // the first command after the run
+    float lo[3], hi[3];                                    // model space bounds
     std::vector<std::pair<const F3DVtx*, size_t>> sources; // the vertices it was made from, to notice when they change
-    std::array<const F3DVtx*, MAX_VERTICES> slots{}; // what the run leaves in the RSP vertex buffer
+    std::array<const F3DVtx*, MAX_VERTICES> slots{};       // what the run leaves in the RSP vertex buffer
+    bool prepared = false;                                 // it has been in view, or its shaders have been asked for
 };
 
 // The texture scale is part of the key because it is applied before the vertices are stored.
@@ -584,14 +597,58 @@ class Interpreter {
   private:
     StaticRun BuildStaticRun(F3DGfx* cmd);
     void FillStaticConstants(StaticMeshConstants& c) const;
+    void FillTextureCoordinates(int t, float uv[4], float texClamp[4]) const;
+    void FillWorldMatrix(const StaticRun& run, float world[3][4], float lo[3], float hi[3]) const;
     void DropChangedStaticRuns();
     void ClearStaticRuns();
     std::unordered_map<StaticRunKey, StaticRun, StaticRunKeyHash> mStaticRuns;
     std::array<const F3DVtx*, MAX_VERTICES> mSkippedSources{}; // for each skipped slot: the vertex that belongs there
     std::array<StaticRunKey, MAX_VERTICES> mSkippedRuns{};     // and the run that skipped it
-    std::pair<const F3DGfx*, const F3DGfx*> mClassicRun{}; // commands that are not to be tried again this frame
+    std::pair<const F3DGfx*, const F3DGfx*> mClassicRun{};     // commands that are not to be tried again this frame
     bool mStaticGeometryEnabled = true;
+
+    // Shadows. What casts them is collected while a frame is drawn and used for the next one: the shadow maps are
+    // needed before the frame's own shapes are known.
+    bool PrepareSunShadows();
+    void RecordShadowCaster(const StaticRun& run, bool sun);
+    void LogSlowPicture();
+    std::chrono::steady_clock::time_point mPictureStart{};
+    float mPictureDrawTime = 0.0f, mUsualPictureTime = 0.0f; // in milliseconds
+    void RecordShadowTriangle(const LoadedVertex* const v[3]);
+    int64_t FillCasterTexture(float uv[4], float texClamp[4]) const;
+    void GroupMovingShadows();
+    enum class SunShadows { Unknown, Off, On } mSunShadows = SunShadows::Unknown; // for the current frame
+    int mShadowLight = 0;
+    int8_t mShadowLightDir[3]{};
+    int mCurrentShadowLight = -1; // number of the same light among the current ones, -1 if it isn't there
+    float mShadowStrength = 0;
+    bool mRecordShadows = false;         // the sun, the moon or a point light casts shadows in this frame
+    float mShadowViewProjection[4][4]{}; // of the camera that the shadow maps are made for
+    std::vector<ShadowCaster> mShadowCasters, mLastShadowCasters;
+    MovingShadowCasters mMovingShadows, mLastMovingShadows;
+    struct Bounds {
+        float lo[3], hi[3];
+    };
+    std::vector<Bounds> mLastMovingBounds; // of every 64 triangles in mLastMovingShadows
+    // The texture for the last part of mMovingShadows. It holds as long as the triangle state is the same.
+    uint64_t mMovingShadowState = 0;
+    float mMovingShadowUv[4]{};
     bool mStaticRunsStale = false; // all runs are to be dropped before the next frame
+
+    // Torches and other lights that shine on static runs
+    void PreparePointLights();
+    uint32_t PointLightsReaching(const float lo[3], const float hi[3]) const;
+    enum class PointLights { Unknown, Off, On } mPointLights = PointLights::Unknown; // for the current frame
+    struct ShadowLight {
+        int id; // as in gfx_set_point_lights
+        float position[3];
+        float reach;    // things within this distance cast shadows
+        float strength; // 0 to 1: shadows come and go softly. 0 = free for another light
+    };
+    void ChooseShadowLights(const float eye[3], float seconds);
+    uint32_t AddPointShadowMaps(const ShadowLight& light, int first, std::vector<PointShadowMap>& maps) const;
+    std::array<ShadowLight, MAX_SHADOW_LIGHTS> mShadowLights{};
+    std::chrono::steady_clock::time_point mShadowLightsTime{}; // of the last choice
 
   public:
     RSP* mRsp;
@@ -619,6 +676,11 @@ class Interpreter {
     bool mDroppedFrame{};
     float* mBufVbo; // 3 vertices in a triangle and 32 floats per vtx
     size_t mBufVboLen{};
+    std::vector<float> mBufShadows; // for DrawShadowedTriangles, always large enough for a full buffer
+    size_t mBufShadowsLen = 0;
+    uint8_t mBufShadeInputs = 0; // the same; 0 = plain DrawTriangles
+    bool mBufSun = false;
+    uint32_t mBufLights = 0;
     size_t mBufVboNumTris{};
     GfxWindowBackend* mWapi = nullptr;
     GfxRenderingAPI* mRapi = nullptr;

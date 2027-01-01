@@ -2,7 +2,10 @@
 
 #include <cstdio>
 #include <vector>
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
+#include <optional>
 
 #include <map>
 #include <unordered_map>
@@ -491,6 +494,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
 
     ThrowIfFailed(mDevice->CreateInputLayout(ied, ied_index, vs->GetBufferPointer(), vs->GetBufferSize(),
                                              prg->input_layout.GetAddressOf()));
+    prg->inputs.assign(ied, ied + ied_index);
 
     // Blend state
 
@@ -575,6 +579,17 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
     TextureData* texture_data = &mTextures[mCurrentTextureIds[mCurrentTile]];
     texture_data->width = width;
     texture_data->height = height;
+
+    // A shadow map drawn with the texture's old picture has to be drawn again
+    const auto forget = [this](DrawnShadowMap& drawn) {
+        if (std::any_of(drawn.casters.begin(), drawn.casters.end(), [this](const ShadowCaster& caster) {
+                return caster.texture == (int64_t)mCurrentTextureIds[mCurrentTile];
+            })) {
+            drawn = {};
+        }
+    };
+    std::for_each(std::begin(mShadows.drawn), std::end(mShadows.drawn), forget);
+    std::for_each(std::begin(mPointShadows.drawn), std::end(mPointShadows.drawn), forget);
 
     D3D11_TEXTURE2D_DESC texture_desc;
     ZeroMemory(&texture_desc, sizeof(D3D11_TEXTURE2D_DESC));
@@ -856,6 +871,18 @@ uint32_t GfxRenderingAPIDX11::CreateStaticMesh(const StaticMeshVertex* vertices,
            mesh.vertex_buffer.GetAddressOf());
     create(indices, numIndices * sizeof(uint32_t), D3D11_BIND_INDEX_BUFFER, mesh.index_buffer.GetAddressOf());
 
+    for (size_t first = 0; first < numIndices; first += StaticMeshD3D11::CHUNK_INDICES) {
+        StaticMeshD3D11::Chunk& chunk = mesh.chunks.emplace_back();
+        const uint32_t* begin = indices + first;
+        const uint32_t* end = begin + std::min((size_t)StaticMeshD3D11::CHUNK_INDICES, numIndices - first);
+        for (int i = 0; i < 3; i++) {
+            const auto [lo, hi] = std::minmax_element(
+                begin, end, [&](uint32_t a, uint32_t b) { return vertices[a].pos[i] < vertices[b].pos[i]; });
+            chunk.center[i] = (vertices[*lo].pos[i] + vertices[*hi].pos[i]) / 2.0f;
+            chunk.half[i] = (vertices[*hi].pos[i] - vertices[*lo].pos[i]) / 2.0f;
+        }
+    }
+
     const uint32_t id = mNextStaticMesh++;
     mStaticMeshes[id] = mesh;
     return id;
@@ -865,41 +892,776 @@ void GfxRenderingAPIDX11::DeleteStaticMesh(uint32_t id) {
     mStaticMeshes.erase(id);
 }
 
-void GfxRenderingAPIDX11::CreateStaticVertexShader(ShaderProgramD3D11* prg) {
-    CCFeatures cc_features;
-    gfx_cc_get_features(prg->shader_id0, prg->shader_id1, &cc_features);
-    size_t numFloats;
-    // The same source as the pixel shader of prg, so what VSStatic returns fits what that pixel shader takes.
-    const std::string source = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
-                                                                mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
-
-    ComPtr<ID3DBlob> vs, error_blob;
-    HRESULT hr = mD3dCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "VSStatic", "vs_4_0",
-                             D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, vs.GetAddressOf(), error_blob.GetAddressOf());
+ComPtr<ID3DBlob> GfxRenderingAPIDX11::CompileShader(const std::string& source, const char* entry, const char* target) {
+    ComPtr<ID3DBlob> blob, error_blob;
+    HRESULT hr = mD3dCompile(source.data(), source.size(), nullptr, nullptr, nullptr, entry, target,
+                             D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, blob.GetAddressOf(), error_blob.GetAddressOf());
     if (FAILED(hr)) {
-        char* err = (char*)error_blob->GetBufferPointer();
-        MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
-        throw Ship::HResultException(hr, "Static vertex shader compilation failed");
+        const char* error = error_blob != nullptr ? (const char*)error_blob->GetBufferPointer() : "";
+        throw Ship::HResultException(hr, std::string("Compiling ") + entry + " failed: " + error);
     }
-    ThrowIfFailed(mDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
-                                              prg->static_vertex_shader.GetAddressOf()));
+    return blob;
+}
 
-    const D3D11_INPUT_ELEMENT_DESC layout[] = {
+BackgroundWorkers::~BackgroundWorkers() {
+    {
+        const std::lock_guard lock(mMutex);
+        mStop = true;
+    }
+    mAdded.notify_all();
+    for (std::thread& thread : mThreads) {
+        thread.join();
+    }
+}
+
+void BackgroundWorkers::Add(std::function<void()> work, bool urgent) {
+    if (mThreads.empty()) {
+        const int count = std::clamp((int)std::thread::hardware_concurrency() / 2 - 1, 1, 4);
+        for (int i = 0; i < count; i++) {
+            mThreads.emplace_back([this]() { Run(); });
+        }
+    }
+    {
+        const std::lock_guard lock(mMutex);
+        (urgent ? mUrgent : mOther).push_back(std::move(work));
+    }
+    mAdded.notify_one();
+}
+
+void BackgroundWorkers::Run() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    std::unique_lock lock(mMutex);
+    while (true) {
+        mAdded.wait(lock, [this]() { return mStop || !mUrgent.empty() || !mOther.empty(); });
+        if (mStop) {
+            return;
+        }
+        auto& queue = mUrgent.empty() ? mOther : mUrgent;
+        const std::function<void()> work = std::move(queue.front());
+        queue.pop_front();
+        lock.unlock();
+        work();
+        lock.lock();
+    }
+}
+
+// Any thread may do this, but only one for the same shaders.
+void GfxRenderingAPIDX11::CompileExtraShaders(ExtraShadersD3D11& shaders, int kind) {
+    auto expected = ExtraShadersD3D11::Waiting;
+    if (!shaders.state.compare_exchange_strong(expected, ExtraShadersD3D11::Compiling)) {
+        return;
+    }
+    auto result = ExtraShadersD3D11::Ready;
+    try {
+        const char* entry = (kind & ShaderProgramD3D11::TRIANGLES) != 0 ? "VSMain" : "VSStatic";
+        // 4.0 only allows 16 values for each corner. Some materials have more, together with those for the light.
+        const char* version = mFeatureLevel >= D3D_FEATURE_LEVEL_10_1 ? "vs_4_1" : "vs_4_0";
+        shaders.vertex_code = CompileShader(shaders.source, entry, version);
+        ThrowIfFailed(mDevice->CreateVertexShader(shaders.vertex_code->GetBufferPointer(),
+                                                  shaders.vertex_code->GetBufferSize(), nullptr,
+                                                  shaders.vertex.GetAddressOf()));
+        if (kind != 0) {
+            const ComPtr<ID3DBlob> pixel_code = CompileShader(shaders.source, "PSMain", "ps_4_0");
+            ThrowIfFailed(mDevice->CreatePixelShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(),
+                                                     nullptr, shaders.pixel.GetAddressOf()));
+        }
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("Shaders of kind {} can't be used: {}", kind, e.what());
+        result = ExtraShadersD3D11::Failed;
+    }
+    shaders.state = result;
+    shaders.state.notify_all();
+}
+
+// Returns nullptr while they are being compiled, except with When::Now.
+const ExtraShadersD3D11* GfxRenderingAPIDX11::GetExtraShaders(ShaderProgramD3D11* prg, int kind, When when) {
+    std::shared_ptr<ExtraShadersD3D11>& shaders = prg->extra_shaders[kind];
+    if (shaders != nullptr && shaders->state == ExtraShadersD3D11::Ready) {
+        return shaders.get();
+    }
+    const bool first = shaders == nullptr;
+    std::optional<FirstTimeWorkTimer> timer;
+    if (first || when == When::Now) {
+        timer.emplace(gFirstTimeWorks.shaders);
+    }
+    if (first) {
+        shaders = std::make_shared<ExtraShadersD3D11>();
+        CCFeatures cc_features;
+        gfx_cc_get_features(prg->shader_id0, prg->shader_id1, &cc_features);
+        size_t numFloats;
+        shaders->source = gfx_direct3d_common_build_shader(
+            numFloats, cc_features, false, mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode,
+            (kind & ShaderProgramD3D11::SUN) != 0, (kind & ShaderProgramD3D11::POINTS) != 0);
+    }
+    if (when == When::Now) {
+        CompileExtraShaders(*shaders, kind);
+        shaders->state.wait(ExtraShadersD3D11::Compiling); // another thread may have been faster
+    } else if (first || (when == When::Soon && !shaders->urgent)) {
+        shaders->urgent = when == When::Soon;
+        mShaderWorkers.Add([this, shaders, kind]() { CompileExtraShaders(*shaders, kind); }, shaders->urgent);
+    }
+    return shaders->state == ExtraShadersD3D11::Ready ? shaders.get() : nullptr;
+}
+
+// Those for the kind that is asked for, or for a simpler one until they are ready
+const ExtraShadersD3D11* GfxRenderingAPIDX11::GetStaticShaders(ShaderProgramD3D11* prg, int kind) {
+    const ExtraShadersD3D11* shaders = nullptr;
+    if (kind != 0) {
+        shaders = GetExtraShaders(prg, kind, When::Soon);
+        for (const int part : { ShaderProgramD3D11::SUN, ShaderProgramD3D11::POINTS }) {
+            const auto& simpler = prg->extra_shaders[kind & part];
+            if (shaders == nullptr && simpler != nullptr && simpler->state == ExtraShadersD3D11::Ready) {
+                shaders = simpler.get();
+            }
+        }
+    }
+    if (shaders == nullptr) {
+        shaders = GetExtraShaders(prg, 0, When::Now);
+        if (shaders == nullptr) {
+            throw std::runtime_error("No shaders for a static mesh");
+        }
+    }
+    // Navi or a torch may come close at any time.
+    if (prg->extra_shaders[kind | ShaderProgramD3D11::POINTS] == nullptr) {
+        GetExtraShaders(prg, kind | ShaderProgramD3D11::POINTS, When::Later);
+    }
+    if (prg->static_input_layout == nullptr) {
+        const D3D11_INPUT_ELEMENT_DESC layout[] = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(StaticMeshVertex, pos),
+              D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(StaticMeshVertex, uv), D3D11_INPUT_PER_VERTEX_DATA,
+              0 },
+            { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(StaticMeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA,
+              0 },
+            { "NORMAL", 0, DXGI_FORMAT_R8G8B8A8_SNORM, 0, offsetof(StaticMeshVertex, normal),
+              D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        };
+        ThrowIfFailed(mDevice->CreateInputLayout(layout, ARRAYSIZE(layout), shaders->vertex_code->GetBufferPointer(),
+                                                 shaders->vertex_code->GetBufferSize(),
+                                                 prg->static_input_layout.GetAddressOf()));
+    }
+    return shaders;
+}
+
+void GfxRenderingAPIDX11::PrepareStaticMeshShaders(bool sun) {
+    const int kind = sun ? ShaderProgramD3D11::SUN : 0;
+    for (const int k : { 0, kind, kind | ShaderProgramD3D11::POINTS }) {
+        if (mShaderProgram->extra_shaders[k] == nullptr) {
+            GetExtraShaders(mShaderProgram, k, When::Later);
+        }
+    }
+}
+
+// Those that are asked for, or simpler ones until they are ready, or nullptr
+const ExtraShadersD3D11* GfxRenderingAPIDX11::GetTriangleShaders(ShaderProgramD3D11* prg, bool sun, bool points,
+                                                                 ID3D11InputLayout** input_layout) {
+    int kind = (sun ? ShaderProgramD3D11::SUN : 0) | (points ? ShaderProgramD3D11::POINTS : 0);
+    const ExtraShadersD3D11* shaders = GetExtraShaders(prg, kind | ShaderProgramD3D11::TRIANGLES, When::Soon);
+    if (shaders == nullptr && kind == (ShaderProgramD3D11::SUN | ShaderProgramD3D11::POINTS)) {
+        kind = ShaderProgramD3D11::SUN;
+        shaders = GetExtraShaders(prg, kind | ShaderProgramD3D11::TRIANGLES, When::Soon);
+    }
+    // It may come close to a torch or Navi at any time.
+    if (prg->extra_shaders[kind | ShaderProgramD3D11::POINTS | ShaderProgramD3D11::TRIANGLES] == nullptr) {
+        GetExtraShaders(prg, kind | ShaderProgramD3D11::POINTS | ShaderProgramD3D11::TRIANGLES, When::Later);
+    }
+    if (shaders == nullptr) {
+        return nullptr;
+    }
+    ComPtr<ID3D11InputLayout>& input = prg->triangle_input_layouts[kind];
+    if (input == nullptr) {
+        std::vector<D3D11_INPUT_ELEMENT_DESC> layout = prg->inputs;
+        const auto add = [&layout](const char* name, UINT number) {
+            layout.push_back({ name, 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, number * 3 * (UINT)sizeof(float),
+                               D3D11_INPUT_PER_VERTEX_DATA, 0 });
+        };
+        add("WORLDPOS", 0);
+        add("SUNLIGHT", 1);
+        if ((kind & ShaderProgramD3D11::POINTS) != 0) {
+            add("SHADE", 2);
+            add("LAMPS", 3);
+            add("FACING", 4);
+        }
+        ThrowIfFailed(mDevice->CreateInputLayout(layout.data(), (UINT)layout.size(),
+                                                 shaders->vertex_code->GetBufferPointer(),
+                                                 shaders->vertex_code->GetBufferSize(), input.GetAddressOf()));
+    }
+    *input_layout = input.Get();
+    return shaders;
+}
+
+// The body of a character is made of flat triangles, and it has moved since the shadow maps were drawn. So parts of it
+// that are close to each other cast no shadows on each other.
+constexpr float ACTOR_SHADOW_DISTANCE = 8.0f;
+// Navi flies through characters. Her light would jump from one side to the other if its direction were exact so close.
+constexpr float ACTOR_LIGHT_DISTANCE = 20.0f;
+// The pictures of rooms are dark, so light makes them up to twice as bright. Those of characters are made to be shown
+// as they are, and Navi is always near Link.
+constexpr float ACTOR_LESS_BRIGHT = 0.8f;
+
+void GfxRenderingAPIDX11::DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris,
+                                                const ShadowedTriangles& triangles) {
+    ID3D11InputLayout* input_layout = nullptr;
+    const ExtraShadersD3D11* shaders =
+        GetTriangleShaders(mShaderProgram, triangles.sun, triangles.lights != 0, &input_layout);
+    if (shaders == nullptr) {
+        DrawTriangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris); // without shadows for now
+        return;
+    }
+    if (mShadowedVertexBuffer == nullptr) {
+        D3D11_BUFFER_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.ByteWidth = 256 * 3 * ShadowedTriangles::LIT_FLOATS * sizeof(float); // as many as in mVertexBuffer
+        desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ThrowIfFailed(mDevice->CreateBuffer(&desc, nullptr, mShadowedVertexBuffer.GetAddressOf()));
+    }
+
+    ApplyDrawState();
+    ApplyBlendState();
+    UploadBuffer(mVertexBuffer.Get(), buf_vbo, buf_vbo_len * sizeof(float));
+    UploadBuffer(mShadowedVertexBuffer.Get(), triangles.values,
+                 buf_vbo_num_tris * 3 * triangles.floats * sizeof(float));
+    StaticMeshConstants constants{};
+    for (int i = 0; i < 7; i++) {
+        std::fill_n(constants.inputShade[i], 3, triangles.shadeInputs >> i & 1 ? 1.0f : 0.0f);
+    }
+    constants.sunShadows[2] = (float)(triangles.lights & 0xFFFF);
+    constants.sunShadows[3] = (float)(triangles.lights >> 16);
+    constants.movingShadows[0] = ACTOR_SHADOW_DISTANCE;
+    constants.movingShadows[1] = ACTOR_LIGHT_DISTANCE;
+    constants.movingShadows[2] = ACTOR_LESS_BRIGHT;
+    UploadBuffer(mStaticMeshCb.Get(), &constants, sizeof(constants));
+
+    ID3D11Buffer* buffers[2] = { mVertexBuffer.Get(), mShadowedVertexBuffer.Get() };
+    const UINT strides[2] = { mShaderProgram->numFloats * (UINT)sizeof(float),
+                              (UINT)(triangles.floats * sizeof(float)) };
+    const UINT offsets[2] = {};
+    mContext->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+    mContext->IASetInputLayout(input_layout);
+    mContext->VSSetShader(shaders->vertex.Get(), 0, 0);
+    mContext->PSSetShader(shaders->pixel.Get(), 0, 0);
+    if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+        mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+    mContext->Draw((UINT)buf_vbo_num_tris * 3, 0);
+
+    // DrawTriangles has to set its own shaders again.
+    mLastShaderProgram = nullptr;
+    mLastVertexBufferStride = 0;
+}
+
+bool GfxRenderingAPIDX11::SupportsSunShadows() {
+    return SupportsStaticMeshes();
+}
+
+bool GfxRenderingAPIDX11::SupportsPointLights() {
+    return SupportsStaticMeshes();
+}
+
+void GfxRenderingAPIDX11::SetPointLights(const PointLightConstants& constants) {
+    if (mPointLightCb == nullptr) {
+        D3D11_BUFFER_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.ByteWidth = sizeof(PointLightConstants);
+        desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ThrowIfFailed(mDevice->CreateBuffer(&desc, nullptr, mPointLightCb.GetAddressOf()));
+    }
+    D3D11_MAPPED_SUBRESOURCE ms;
+    ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
+    ThrowIfFailed(mContext->Map(mPointLightCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
+    memcpy(ms.pData, &constants, sizeof(constants));
+    mContext->Unmap(mPointLightCb.Get(), 0);
+    mContext->PSSetConstantBuffers(6, 1, mPointLightCb.GetAddressOf());
+}
+
+struct ShadowCasterCB {
+    float world[3][4];
+    float to_clip[4][4];
+    float uv[4];
+    float texClamp[4];
+};
+
+void GfxRenderingAPIDX11::CreateShadowMaps(DXGI_FORMAT texture_format, DXGI_FORMAT depth_format,
+                                           DXGI_FORMAT view_format, UINT size, UINT count,
+                                           ComPtr<ID3D11DepthStencilView>* targets,
+                                           ComPtr<ID3D11ShaderResourceView>& maps) {
+    D3D11_TEXTURE2D_DESC texture_desc;
+    ZeroMemory(&texture_desc, sizeof(texture_desc));
+    texture_desc.Width = texture_desc.Height = size;
+    texture_desc.MipLevels = 1;
+    texture_desc.ArraySize = count;
+    texture_desc.Format = texture_format;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> texture;
+    ThrowIfFailed(mDevice->CreateTexture2D(&texture_desc, nullptr, texture.GetAddressOf()));
+
+    for (UINT i = 0; i < count; i++) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC view_desc;
+        ZeroMemory(&view_desc, sizeof(view_desc));
+        view_desc.Format = depth_format;
+        view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        view_desc.Texture2DArray.FirstArraySlice = i;
+        view_desc.Texture2DArray.ArraySize = 1;
+        ThrowIfFailed(mDevice->CreateDepthStencilView(texture.Get(), &view_desc, targets[i].GetAddressOf()));
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    ZeroMemory(&srv_desc, sizeof(srv_desc));
+    srv_desc.Format = view_format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    srv_desc.Texture2DArray.MipLevels = 1;
+    srv_desc.Texture2DArray.ArraySize = count;
+    ThrowIfFailed(mDevice->CreateShaderResourceView(texture.Get(), &srv_desc, maps.GetAddressOf()));
+}
+
+void GfxRenderingAPIDX11::CreateShadowResources() {
+    D3D11_RASTERIZER_DESC rasterizer_desc;
+    ZeroMemory(&rasterizer_desc, sizeof(rasterizer_desc));
+    rasterizer_desc.FillMode = D3D11_FILL_SOLID;
+    rasterizer_desc.CullMode = D3D11_CULL_NONE;
+    rasterizer_desc.SlopeScaledDepthBias = 1.5f;
+    rasterizer_desc.DepthClipEnable = false; // what stands between the light and the map still casts its shadow
+    ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mShadows.rasterizer.GetAddressOf()));
+    rasterizer_desc.SlopeScaledDepthBias = 0.0f;
+    rasterizer_desc.DepthClipEnable = true; // what is behind the light has nothing to do with this side
+    ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mPointShadows.rasterizer.GetAddressOf()));
+
+    D3D11_DEPTH_STENCIL_DESC depth_desc;
+    ZeroMemory(&depth_desc, sizeof(depth_desc));
+    depth_desc.DepthEnable = true;
+    depth_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    depth_desc.DepthFunc = D3D11_COMPARISON_LESS;
+    ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_desc, mShadows.depth.GetAddressOf()));
+    depth_desc.DepthFunc = D3D11_COMPARISON_GREATER;
+    ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_desc, mPointShadows.depth.GetAddressOf()));
+
+    D3D11_BUFFER_DESC buffer_desc;
+    ZeroMemory(&buffer_desc, sizeof(buffer_desc));
+    buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
+    buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    buffer_desc.ByteWidth = sizeof(ShadowConstants);
+    ThrowIfFailed(mDevice->CreateBuffer(&buffer_desc, nullptr, mShadows.receiver_cb.GetAddressOf()));
+    buffer_desc.ByteWidth = sizeof(ShadowCasterCB);
+    ThrowIfFailed(mDevice->CreateBuffer(&buffer_desc, nullptr, mShadows.caster_cb.GetAddressOf()));
+
+    const std::string source = R"(
+cbuffer Caster : register(b0) {
+    float4 world[3];
+    float4 to_clip[4];
+    float4 uv;
+    float4 tex_clamp;
+}
+Texture2D tex : register(t0);
+SamplerState tex_sampler : register(s0);
+
+struct Corner {
+    float4 position : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+Corner VSMain(float3 pos : POSITION, float2 tc : TEXCOORD0) {
+    float4 p = float4(pos, 1.0);
+    p = float4(dot(p, world[0]), dot(p, world[1]), dot(p, world[2]), 1.0);
+    Corner result;
+    result.position = float4(dot(p, to_clip[0]), dot(p, to_clip[1]), dot(p, to_clip[2]), dot(p, to_clip[3]));
+    result.uv = tc * uv.xy + uv.zw;
+    return result;
+}
+
+float Alpha(float2 tc) {
+    return tex.Sample(tex_sampler, lerp(tc, clamp(tc, 0.0, tex_clamp.xy), tex_clamp.zw)).a;
+}
+
+// Blends the four nearest texels, whatever the sampler does: the shadow of a small texture would show its squares.
+// At this limit a single texel keeps its size.
+void PSCutout(Corner corner) {
+    float2 size;
+    tex.GetDimensions(size.x, size.y);
+    float2 texel = corner.uv * size - 0.5;
+    float2 f = frac(texel);
+    float2 lo = (floor(texel) + 0.5) / size, hi = lo + 1.0 / size;
+    float alpha = lerp(lerp(Alpha(lo), Alpha(float2(hi.x, lo.y)), f.x), lerp(Alpha(float2(lo.x, hi.y)), Alpha(hi), f.x), f.y);
+    clip(alpha - 0.38);
+}
+)";
+    const ComPtr<ID3DBlob> vs = CompileShader(source, "VSMain", "vs_4_0");
+    const ComPtr<ID3DBlob> ps = CompileShader(source, "PSCutout", "ps_4_0");
+    ThrowIfFailed(mDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
+                                              mShadows.vertex_shader.GetAddressOf()));
+    ThrowIfFailed(mDevice->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr,
+                                             mShadows.cutout_shader.GetAddressOf()));
+    D3D11_INPUT_ELEMENT_DESC layout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(StaticMeshVertex, pos), D3D11_INPUT_PER_VERTEX_DATA,
           0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(StaticMeshVertex, uv), D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(StaticMeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA,
-          0 },
     };
     ThrowIfFailed(mDevice->CreateInputLayout(layout, ARRAYSIZE(layout), vs->GetBufferPointer(), vs->GetBufferSize(),
-                                             prg->static_input_layout.GetAddressOf()));
+                                             mShadows.mesh_layout.GetAddressOf()));
+    layout[1].AlignedByteOffset = 3 * sizeof(float); // see MovingShadowCasters
+    ThrowIfFailed(mDevice->CreateInputLayout(layout, ARRAYSIZE(layout), vs->GetBufferPointer(), vs->GetBufferSize(),
+                                             mShadows.triangle_layout.GetAddressOf()));
+}
+
+static bool SameCaster(const ShadowCaster& a, const ShadowCaster& b) {
+    return a.mesh == b.mesh && a.texture == b.texture && memcmp(a.world, b.world, sizeof(a.world)) == 0 &&
+           memcmp(a.uv, b.uv, sizeof(a.uv)) == 0 && memcmp(a.texClamp, b.texClamp, sizeof(a.texClamp)) == 0;
+}
+
+void GfxRenderingAPIDX11::UploadBuffer(ID3D11Buffer* buffer, const void* data, size_t size) {
+    D3D11_MAPPED_SUBRESOURCE ms;
+    ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
+    ThrowIfFailed(mContext->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
+    memcpy(ms.pData, data, size);
+    mContext->Unmap(buffer, 0);
+}
+
+void GfxRenderingAPIDX11::StartShadowMaps(UINT size, ID3D11RasterizerState* rasterizer,
+                                          ID3D11DepthStencilState* depth) {
+    UINT num_viewports = 1, num_scissors = 1;
+    mContext->RSGetViewports(&num_viewports, &mShadows.old_viewport);
+    mContext->RSGetScissorRects(&num_scissors, &mShadows.old_scissor);
+
+    ID3D11ShaderResourceView* no_maps[4] = {};
+    mContext->PSSetShaderResources(6, 4, no_maps);
+    const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (float)size, (float)size, 0.0f, 1.0f };
+    mContext->RSSetViewports(1, &viewport);
+    mContext->RSSetState(rasterizer);
+    mContext->OMSetDepthStencilState(depth, 0);
+    mContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    mContext->VSSetShader(mShadows.vertex_shader.Get(), 0, 0);
+    mContext->VSSetConstantBuffers(0, 1, mShadows.caster_cb.GetAddressOf());
+    mContext->PSSetConstantBuffers(0, 1, mShadows.caster_cb.GetAddressOf());
+}
+
+// The texture that cuts holes in the next shape for a shadow map. Returns false if the shape is solid.
+bool GfxRenderingAPIDX11::SetCasterTexture(int64_t number) {
+    const bool cutout = number >= 0 && (size_t)number < mTextures.size();
+    mContext->PSSetShader(cutout ? mShadows.cutout_shader.Get() : nullptr, 0, 0);
+    if (cutout) {
+        const TextureData& texture = mTextures[(size_t)number];
+        mContext->PSSetShaderResources(0, 1, texture.resource_view.GetAddressOf());
+        mContext->PSSetSamplers(0, 1, texture.sampler_state.GetAddressOf());
+    }
+    return cutout;
+}
+
+// Draws the parts of a mesh that lie in a shadow map and not further from the light than reach.
+void GfxRenderingAPIDX11::DrawChunksInMap(const StaticMeshD3D11& mesh, const float (&world)[3][4],
+                                          const float (&to_clip)[4][4], float reach) {
+    float clip[4][4]; // from the mesh to the map
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            clip[i][j] = to_clip[i][0] * world[0][j] + to_clip[i][1] * world[1][j] + to_clip[i][2] * world[2][j] +
+                         (j == 3 ? to_clip[i][3] : 0.0f);
+        }
+    }
+    // A point p is on the inner side if dot(plane, float4(p, 1)) > 0. In front of the light, near enough, and between
+    // the four edges of the map
+    float planes[6][4];
+    for (int j = 0; j < 4; j++) {
+        planes[0][j] = clip[3][j];
+        planes[1][j] = (j == 3 ? reach : 0.0f) - clip[3][j];
+        for (int i = 0; i < 2; i++) {
+            planes[2 + i][j] = clip[3][j] + clip[i][j];
+            planes[4 + i][j] = clip[3][j] - clip[i][j];
+        }
+    }
+    const auto in_map = [&planes](const StaticMeshD3D11::Chunk& chunk) {
+        return std::all_of(std::begin(planes), std::end(planes), [&chunk](const float(&plane)[4]) {
+            float largest = plane[3];
+            for (int i = 0; i < 3; i++) {
+                largest += plane[i] * chunk.center[i] + std::abs(plane[i]) * chunk.half[i];
+            }
+            return largest > 0.0f;
+        });
+    };
+
+    const auto draw = [this, &mesh](size_t first, size_t end) {
+        const UINT first_index = (UINT)first * StaticMeshD3D11::CHUNK_INDICES;
+        mContext->DrawIndexed(std::min((UINT)end * StaticMeshD3D11::CHUNK_INDICES, mesh.num_indices) - first_index,
+                              first_index, 0);
+    };
+    // A draw costs more than a few triangles, so small gaps are drawn too.
+    constexpr size_t GAP = 3;
+    size_t first = 0, end = 0;
+    for (size_t i = 0; i < mesh.chunks.size(); i++) {
+        if (!in_map(mesh.chunks[i])) {
+            continue;
+        }
+        if (i > end + GAP || end == 0) {
+            if (end != 0) {
+                draw(first, end);
+            }
+            first = i;
+        }
+        end = i + 1;
+    }
+    if (end != 0) {
+        draw(first, end);
+    }
+}
+
+// Draws what doesn't move, unless the map already shows just that.
+void GfxRenderingAPIDX11::DrawStaticShadows(DrawnShadowMap& drawn, ID3D11DepthStencilView* target, float farthest,
+                                            float reach, const float (&to_clip)[4][4],
+                                            const std::vector<const ShadowCaster*>& casters) {
+    if (memcmp(drawn.to_clip, to_clip, sizeof(to_clip)) == 0 && drawn.reach == reach &&
+        std::equal(casters.begin(), casters.end(), drawn.casters.begin(), drawn.casters.end(),
+                   [](const ShadowCaster* a, const ShadowCaster& b) { return SameCaster(*a, b); })) {
+        return;
+    }
+    memcpy(drawn.to_clip, to_clip, sizeof(to_clip));
+    drawn.reach = reach;
+    drawn.casters.clear();
+
+    mContext->OMSetRenderTargets(0, nullptr, target);
+    mContext->ClearDepthStencilView(target, D3D11_CLEAR_DEPTH, farthest, 0);
+    mContext->IASetInputLayout(mShadows.mesh_layout.Get());
+    ShadowCasterCB cb;
+    ZeroMemory(&cb, sizeof(cb));
+    memcpy(cb.to_clip, to_clip, sizeof(cb.to_clip));
+    const UINT stride = sizeof(StaticMeshVertex), offset = 0;
+    for (const ShadowCaster* caster : casters) {
+        const auto it = mStaticMeshes.find(caster->mesh);
+        if (it == mStaticMeshes.end()) {
+            continue; // deleted since
+        }
+        drawn.casters.push_back(*caster);
+        memcpy(cb.world, caster->world, sizeof(cb.world));
+        memcpy(cb.uv, caster->uv, sizeof(cb.uv));
+        memcpy(cb.texClamp, caster->texClamp, sizeof(cb.texClamp));
+        UploadBuffer(mShadows.caster_cb.Get(), &cb, sizeof(cb));
+
+        SetCasterTexture(caster->texture);
+        mContext->IASetVertexBuffers(0, 1, it->second.vertex_buffer.GetAddressOf(), &stride, &offset);
+        mContext->IASetIndexBuffer(it->second.index_buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
+        DrawChunksInMap(it->second, caster->world, to_clip, reach);
+    }
+}
+
+void GfxRenderingAPIDX11::UploadMovingShadows(const MovingShadowCasters& moving) {
+    const UINT size = (UINT)(moving.corners.size() * sizeof(float));
+    if (size == 0) {
+        return;
+    }
+    if (size > mShadows.triangles_size) {
+        mShadows.triangles_size = size * 3 / 2;
+        mShadows.triangles.Reset();
+        D3D11_BUFFER_DESC desc;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.ByteWidth = mShadows.triangles_size;
+        desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ThrowIfFailed(mDevice->CreateBuffer(&desc, nullptr, mShadows.triangles.GetAddressOf()));
+    }
+    UploadBuffer(mShadows.triangles.Get(), moving.corners.data(), size);
+    const UINT stride = MovingShadowCasters::FLOATS * sizeof(float), offset = 0;
+    mContext->IASetInputLayout(mShadows.triangle_layout.Get());
+    mContext->IASetVertexBuffers(0, 1, mShadows.triangles.GetAddressOf(), &stride, &offset);
+}
+
+// Draws count corners from the first one on. Call UploadMovingShadows first.
+void GfxRenderingAPIDX11::DrawMovingShadows(ID3D11DepthStencilView* target, float farthest,
+                                            const float (&to_clip)[4][4], const MovingShadowCasters& moving,
+                                            size_t first, size_t count) {
+    mContext->OMSetRenderTargets(0, nullptr, target);
+    mContext->ClearDepthStencilView(target, D3D11_CLEAR_DEPTH, farthest, 0);
+    ShadowCasterCB cb;
+    ZeroMemory(&cb, sizeof(cb));
+    memcpy(cb.to_clip, to_clip, sizeof(cb.to_clip));
+    cb.world[0][0] = cb.world[1][1] = cb.world[2][2] = 1.0f;
+    cb.uv[0] = cb.uv[1] = 1.0f;
+    UploadBuffer(mShadows.caster_cb.Get(), &cb, sizeof(cb));
+    for (const MovingShadowCasters::Part& part : moving.parts) {
+        const size_t begin = std::max(part.first, first), end = std::min(part.first + part.count, first + count);
+        if (begin >= end) {
+            continue;
+        }
+        if (SetCasterTexture(part.texture) && memcmp(cb.texClamp, part.texClamp, sizeof(cb.texClamp)) != 0) {
+            memcpy(cb.texClamp, part.texClamp, sizeof(cb.texClamp));
+            UploadBuffer(mShadows.caster_cb.Get(), &cb, sizeof(cb));
+        }
+        mContext->Draw((UINT)(end - begin), (UINT)begin);
+    }
+}
+
+// Back to the picture
+void GfxRenderingAPIDX11::EndShadowMaps() {
+    FramebufferDX11& fb = mFrameBuffers[mCurrentFramebuffer];
+    mContext->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(),
+                                 fb.has_depth_buffer ? fb.depth_stencil_view.Get() : nullptr);
+    mContext->RSSetViewports(1, &mShadows.old_viewport);
+    mContext->RSSetScissorRects(1, &mShadows.old_scissor);
+    mContext->RSSetState(mRasterizerState.Get());
+    mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
+    mContext->PSSetConstantBuffers(0, 1, mPerFrameCb.GetAddressOf());
+    mContext->PSSetConstantBuffers(5, 1, mShadows.receiver_cb.GetAddressOf());
+    ID3D11ShaderResourceView* maps[4] = { mShadows.maps.Get(), mShadows.moving_maps.Get(), mPointShadows.maps.Get(),
+                                          mPointShadows.moving_maps.Get() };
+    mContext->PSSetShaderResources(6, 4, maps);
+    mLastShaderProgram = nullptr;
+    mLastVertexBufferStride = 0;
+    mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    // The next draw sets these again, even if they are the ones it had
+    mContext->OMSetBlendState(mLastBlendState.Get(), 0, 0xFFFFFFFF);
+    mLastResourceViews[0] = nullptr;
+}
+
+void GfxRenderingAPIDX11::DrawShadowMaps(const ShadowConstants& constants,
+                                         const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
+                                         const MovingShadowCasters& moving) {
+    StartShadowTimer();
+    if (mShadows.vertex_shader == nullptr) {
+        CreateShadowResources();
+    }
+    if (mShadows.maps == nullptr) {
+        CreateShadowMaps(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, SHADOW_MAP_SIZE,
+                         SHADOW_CASCADES, mShadows.targets, mShadows.maps);
+        CreateShadowMaps(DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, SHADOW_MAP_SIZE,
+                         MOVING_SHADOW_CASCADES, mShadows.moving_targets, mShadows.moving_maps);
+    }
+    UploadBuffer(mShadows.receiver_cb.Get(), &constants, sizeof(constants));
+
+    StartShadowMaps(SHADOW_MAP_SIZE, mShadows.rasterizer.Get(), mShadows.depth.Get());
+    float to_clip[SHADOW_CASCADES][4][4] = {};
+    for (int cascade = 0; cascade < SHADOW_CASCADES; cascade++) {
+        for (int i = 0; i < 4; i++) {
+            to_clip[cascade][0][i] = constants.toMap[cascade][0][i] * 2.0f - (i == 3 ? 1.0f : 0.0f);
+            to_clip[cascade][1][i] = (i == 3 ? 1.0f : 0.0f) - constants.toMap[cascade][1][i] * 2.0f;
+            to_clip[cascade][2][i] = constants.toMap[cascade][2][i];
+        }
+        to_clip[cascade][3][3] = 1.0f;
+        DrawStaticShadows(mShadows.drawn[cascade], mShadows.targets[cascade].Get(), 1.0f, FLT_MAX, to_clip[cascade],
+                          perCascade[cascade]);
+    }
+    // What moves, in every frame. A map that no such thing reaches is not looked at.
+    UploadMovingShadows(moving);
+    for (int cascade = 0; cascade < MOVING_SHADOW_CASCADES; cascade++) {
+        const float* part = constants.moving[cascade];
+        if (!moving.parts.empty() && part[0] < part[2] && part[1] < part[3]) {
+            DrawMovingShadows(mShadows.moving_targets[cascade].Get(), 1.0f, to_clip[cascade], moving, 0,
+                              moving.NumCorners());
+        }
+    }
+    EndShadowMaps();
+    StopShadowTimer();
+}
+
+void GfxRenderingAPIDX11::DrawPointShadowMaps(const std::vector<PointShadowMap>& maps,
+                                              const MovingShadowCasters& moving) {
+    StartShadowTimer();
+    if (mShadows.vertex_shader == nullptr) {
+        CreateShadowResources();
+    }
+    if (mPointShadows.maps == nullptr) {
+        CreateShadowMaps(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, POINT_SHADOW_MAP_SIZE,
+                         POINT_SHADOW_MAPS, mPointShadows.targets, mPointShadows.maps);
+        CreateShadowMaps(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, POINT_SHADOW_MAP_SIZE,
+                         POINT_SHADOW_MAPS, mPointShadows.moving_targets, mPointShadows.moving_maps);
+    }
+    StartShadowMaps(POINT_SHADOW_MAP_SIZE, mPointShadows.rasterizer.Get(), mPointShadows.depth.Get());
+    for (const PointShadowMap& map : maps) {
+        DrawStaticShadows(mPointShadows.drawn[map.map], mPointShadows.targets[map.map].Get(), 0.0f, map.reach,
+                          map.toClip, map.casters);
+    }
+    UploadMovingShadows(moving);
+    for (const PointShadowMap& map : maps) {
+        if (map.numMoving != 0) {
+            DrawMovingShadows(mPointShadows.moving_targets[map.map].Get(), 0.0f, map.toClip, moving, map.firstMoving,
+                              map.numMoving);
+        }
+    }
+    EndShadowMaps();
+    StopShadowTimer();
+}
+
+// Both kinds of shadow maps are drawn right after each other. The time is that of both together.
+void GfxRenderingAPIDX11::StartShadowTimer() {
+    auto& frame = mGpuTimer.frames[mGpuTimer.current];
+    if (mGpuTimer.running && !frame.shadows) {
+        mContext->End(frame.shadows_start.Get());
+    }
+}
+
+void GfxRenderingAPIDX11::StopShadowTimer() {
+    auto& frame = mGpuTimer.frames[mGpuTimer.current];
+    if (mGpuTimer.running) {
+        mContext->End(frame.shadows_end.Get());
+        frame.shadows = true;
+    }
+}
+
+void GfxRenderingAPIDX11::StartGpuTimer() {
+    auto& frame = mGpuTimer.frames[mGpuTimer.current];
+    if (mGpuTimer.running) {
+        return;
+    }
+    if (frame.clock == nullptr) {
+        const D3D11_QUERY_DESC clock = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 }, time = { D3D11_QUERY_TIMESTAMP, 0 };
+        if (FAILED(mDevice->CreateQuery(&time, frame.start.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.end.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.shadows_start.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&time, frame.shadows_end.GetAddressOf())) ||
+            FAILED(mDevice->CreateQuery(&clock, frame.clock.GetAddressOf()))) {
+            return;
+        }
+    }
+    if (frame.pending) {
+        const auto read = [this](ID3D11Query* query, void* data, UINT size) {
+            return mContext->GetData(query, data, size, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        };
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock;
+        UINT64 start, end, shadows_start = 0, shadows_end = 0;
+        if (!read(frame.clock.Get(), &clock, sizeof(clock)) || !read(frame.start.Get(), &start, sizeof(start)) ||
+            !read(frame.end.Get(), &end, sizeof(end)) ||
+            (frame.shadows && (!read(frame.shadows_start.Get(), &shadows_start, sizeof(shadows_start)) ||
+                               !read(frame.shadows_end.Get(), &shadows_end, sizeof(shadows_end))))) {
+            return; // not known yet, so this frame isn't measured
+        }
+        frame.pending = false;
+        if (!clock.Disjoint && clock.Frequency != 0) {
+            const float to_ms = 1000.0f / (float)clock.Frequency;
+            mGpuTimer.frame_ms += ((float)(end - start) * to_ms - mGpuTimer.frame_ms) * 0.03f;
+            mGpuTimer.shadows_ms += ((float)(shadows_end - shadows_start) * to_ms - mGpuTimer.shadows_ms) * 0.03f;
+        }
+    }
+    mContext->Begin(frame.clock.Get());
+    mContext->End(frame.start.Get());
+    frame.shadows = false;
+    mGpuTimer.running = true;
+}
+
+void GfxRenderingAPIDX11::StopGpuTimer() {
+    if (!mGpuTimer.running) {
+        return;
+    }
+    auto& frame = mGpuTimer.frames[mGpuTimer.current];
+    mContext->End(frame.end.Get());
+    mContext->End(frame.clock.Get());
+    frame.pending = true;
+    mGpuTimer.current = (mGpuTimer.current + 1) % ARRAYSIZE(mGpuTimer.frames);
+    mGpuTimer.running = false;
+}
+
+void GfxRenderingAPIDX11::GetGpuTimes(float& frame, float& shadow_maps) {
+    frame = mGpuTimer.frame_ms;
+    shadow_maps = mGpuTimer.shadows_ms;
 }
 
 void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
     const StaticMeshD3D11& mesh = mStaticMeshes.at(id);
-    if (mShaderProgram->static_vertex_shader == nullptr) {
-        CreateStaticVertexShader(mShaderProgram);
-    }
+    const ExtraShadersD3D11* shaders = GetStaticShaders(
+        mShaderProgram,
+        (constants.sunShadows[1] > 0.0f ? ShaderProgramD3D11::SUN : 0) |
+            (constants.sunShadows[2] + constants.sunShadows[3] > 0.0f ? ShaderProgramD3D11::POINTS : 0));
 
     ApplyDrawState();
     ApplyBlendState();
@@ -925,8 +1687,8 @@ void GfxRenderingAPIDX11::DrawStaticMesh(uint32_t id, const StaticMeshConstants&
     mContext->IASetVertexBuffers(0, 1, mesh.vertex_buffer.GetAddressOf(), &stride, &offset);
     mContext->IASetIndexBuffer(mesh.index_buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
     mContext->IASetInputLayout(mShaderProgram->static_input_layout.Get());
-    mContext->VSSetShader(mShaderProgram->static_vertex_shader.Get(), 0, 0);
-    mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
+    mContext->VSSetShader(shaders->vertex.Get(), 0, 0);
+    mContext->PSSetShader((shaders->pixel != nullptr ? shaders->pixel : mShaderProgram->pixel_shader).Get(), 0, 0);
     if (mLastPrimitaveTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
         mLastPrimitaveTopology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -947,10 +1709,12 @@ void GfxRenderingAPIDX11::OnResize() {
 }
 
 void GfxRenderingAPIDX11::StartFrame() {
+    StartGpuTimer();
     // Set per-frame constant buffer
     ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };
     mContext->PSSetConstantBuffers(0, 3, buffers);
     mContext->VSSetConstantBuffers(4, 1, mStaticMeshCb.GetAddressOf());
+    mContext->PSSetConstantBuffers(4, 1, mStaticMeshCb.GetAddressOf());
 
     mPerFrameCbData.noise_frame++;
     if (mPerFrameCbData.noise_frame > 150) {
@@ -960,6 +1724,7 @@ void GfxRenderingAPIDX11::StartFrame() {
 }
 
 void GfxRenderingAPIDX11::EndFrame() {
+    StopGpuTimer();
     mContext->Flush();
 }
 
@@ -1518,7 +2283,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
 }
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
-                                             bool include_root_signature, bool three_point_filtering, bool use_srgb) {
+                                             bool include_root_signature, bool three_point_filtering, bool use_srgb,
+                                             bool sun_shadows, bool point_lights) {
     raw_numFloats = 4;
 
     prism::Processor processor;
@@ -1560,6 +2326,8 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
         { "o_root_signature", include_root_signature },
         { "o_three_point_filtering", three_point_filtering },
         { "srgb_mode", use_srgb },
+        { "o_sun_shadows", sun_shadows },
+        { "o_point_lights", point_lights },
         { "append_formula", (InvokeFunc)prism_append_formula },
         { "update_floats", (InvokeFunc)update_raw_floats },
     };

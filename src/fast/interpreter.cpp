@@ -20,8 +20,10 @@
 #include <stack>
 #include <array>
 #include <algorithm>
+#include <cfloat>
 #include <atomic>
 #include <limits>
+#include <numeric>
 #include <mutex>
 #include "fast/resource/type/Light.h"
 #include "fast/resource/type/Vertex.h"
@@ -146,7 +148,17 @@ static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 void Interpreter::Flush() {
     if (mBufVboLen > 0) {
         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
-        mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+        if (mBufShadeInputs != 0) {
+            mRapi->DrawShadowedTriangles(
+                mBufVbo, mBufVboLen, mBufVboNumTris,
+                { mBufShadows.data(), mBufLights != 0 ? ShadowedTriangles::LIT_FLOATS : ShadowedTriangles::SUN_FLOATS,
+                  mBufShadeInputs, mBufSun, mBufLights });
+            mBufShadowsLen = 0;
+            mBufSun = false;
+            mBufLights = 0;
+        } else {
+            mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+        }
         mBufVboLen = 0;
         mBufVboNumTris = 0;
     }
@@ -156,6 +168,7 @@ ShaderProgram* Interpreter::LookupOrCreateShaderProgram(uint64_t id0, uint64_t i
     ShaderProgram* prg = mRapi->LookupShader(id0, id1);
     if (prg == nullptr) {
         mRapi->UnloadShader(mRenderingState.mShaderProgram);
+        const FirstTimeWorkTimer timer(gFirstTimeWorks.shaders);
         prg = mRapi->CreateAndLoadNewShader(id0, id1);
         mRenderingState.mShaderProgram = prg;
     }
@@ -435,6 +448,13 @@ void Interpreter::GenerateCC(ColorCombiner* comb, const ColorCombinerKey& key) {
     comb->shader_id1 = shaderId1;
     comb->usedTextures[0] = usedTextures[0];
     comb->usedTextures[1] = usedTextures[1];
+    // The second cycle has the textures the other way round.
+    const auto alpha_reads = [&c](int i, int mux) { return std::find(c[i][1], c[i][1] + 4, mux) != c[i][1] + 4; };
+    if (alpha_reads(0, G_ACMUX_TEXEL0) || alpha_reads(1, G_ACMUX_TEXEL1)) {
+        comb->alphaTexture = 0;
+    } else {
+        comb->alphaTexture = alpha_reads(0, G_ACMUX_TEXEL1) || alpha_reads(1, G_ACMUX_TEXEL0) ? 1 : -1;
+    }
     // comb->prg = gfx_lookup_or_create_mShaderProgram(shader_id0, shader_id1);
     memcpy(comb->shader_input_mapping, shaderInputMapping, sizeof(shaderInputMapping));
 }
@@ -473,6 +493,7 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
     if (it != mResolvedResourceCache.end()) {
         return it->second;
     }
+    const FirstTimeWorkTimer timer(gFirstTimeWorks.files);
     auto res = Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(path);
     // Only memoize a hit. The resource manager caches its own misses, so re-asking
     // for one is cheap, and CacheExternalResource can turn a path that missed into a
@@ -1325,6 +1346,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
     if (TextureCacheLookup(i, key)) {
         return;
     }
+    const FirstTimeWorkTimer timer(gFirstTimeWorks.textures);
 
     // Guard against zero-sized textures that would cause divide-by-zero
     // or GPU API errors in UploadTexture.
@@ -1606,8 +1628,36 @@ void Interpreter::UpdateLightCoeffs() {
     static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};*/
     CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
     CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
+    // Things have other lights than the room, so the sun or moon can have another number here.
+    mCurrentShadowLight = -1;
+    for (int i = 0; i < mRsp->current_num_lights - 1 && mSunShadows == SunShadows::On; i++) {
+        const F3DLight& light = mRsp->current_lights[i];
+        if (memcmp(light.l.dir, mShadowLightDir, sizeof(mShadowLightDir)) == 0 &&
+            ((mRsp->geometry_mode & G_LIGHTING_POSITIONAL) == 0 || light.p.unk3 == 0)) {
+            mCurrentShadowLight = i;
+            break;
+        }
+    }
     mRsp->lights_changed = false;
 }
+
+// How much brighter dark colours of rooms without lighting get, 0 to 1. Rooms with lighting get it from their ambient
+// light. What is painted black stays black: it hides the end of a passage.
+static float sAmbientBoost = 0.0f;
+
+// The same as in the static vertex shaders.
+static void BrightenDarkColor(RGBA& color) {
+    const float largest = std::max({ color.r, color.g, color.b }) / 255.0f;
+    const float t = std::min(largest / 0.04f, 1.0f);
+    for (uint8_t* c : { &color.r, &color.g, &color.b }) {
+        const float value = *c / 255.0f;
+        const float hue = 0.5f + 0.5f * value / std::max(largest, 0.001f);
+        *c = (uint8_t)std::lround((value + sAmbientBoost * (1.0f - value) * hue * t * t * (3.0f - 2.0f * t)) * 255.0f);
+    }
+}
+
+// Lights_BindPoint in the game marks the lights with this. They come from torches, flames or Navi.
+constexpr char POINT_LIGHT_MARK = 'P';
 
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
     // Local copies: the compiler can't prove that writing a loaded vertex leaves the matrix alone.
@@ -1621,6 +1671,36 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
     // These slots are loaded now, so what a static run would have left in them doesn't matter any more.
     if (mSkippedVertices != 0 && n_vertices != 0) {
         mSkippedVertices &= ~(~0ull >> (MAX_VERTICES - std::min<size_t>(n_vertices, MAX_VERTICES)) << dest_index);
+    }
+    // Menus have a camera of their own.
+    const bool in_scene = (mSunShadows == SunShadows::On || mPointLights == PointLights::On) &&
+                          (geometry_mode & G_LIGHTING) != 0 &&
+                          memcmp(mRsp->P_matrix, mShadowViewProjection, sizeof(mShadowViewProjection)) == 0;
+    const bool in_sun = in_scene && mSunShadows == SunShadows::On;
+    const bool room_lights = in_scene && mPointLights == PointLights::On;
+    uint32_t lights = 0;
+    float to_world[3][3]; // for normals, which all have about the same length
+    if ((mRecordShadows || room_lights) && n_vertices != 0) {
+        const float(*mtx)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
+        float lo[3] = { FLT_MAX, FLT_MAX, FLT_MAX }, hi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        for (size_t i = 0; i < n_vertices; i++) {
+            const auto& ob = vertices[i].v.ob;
+            for (int j = 0; j < 3; j++) {
+                const float at = ob[0] * mtx[0][j] + ob[1] * mtx[1][j] + ob[2] * mtx[2][j] + mtx[3][j];
+                mRsp->loaded_vertices[dest_index + i].lit.world[j] = at;
+                lo[j] = std::min(lo[j], at);
+                hi[j] = std::max(hi[j], at);
+            }
+        }
+        if (room_lights) {
+            lights = PointLightsReaching(lo, hi);
+            for (int j = 0; j < 3; j++) {
+                const float scale = 127.0f * std::hypot(mtx[j][0], mtx[j][1], mtx[j][2]);
+                for (int k = 0; k < 3; k++) {
+                    to_world[j][k] = mtx[j][k] / std::max(scale, 0.000001f);
+                }
+            }
+        }
     }
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
         mPackedVertices[dest_index].generation = 0; // a new vertex, so its packed form is out of date
@@ -1636,6 +1716,10 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         float y = v->ob[0] * mp[0][1] + v->ob[1] * mp[1][1] + v->ob[2] * mp[2][1] + mp[3][1];
         float z = v->ob[0] * mp[0][2] + v->ob[1] * mp[1][2] + v->ob[2] * mp[2][2] + mp[3][2];
         float w = v->ob[0] * mp[0][3] + v->ob[1] * mp[1][3] + v->ob[2] * mp[2][3] + mp[3][3];
+
+        d->in_sun = in_sun;
+        d->lights = lights;
+        std::fill_n(d->lit.sun, 3, 0.0f);
 
         float world_pos[3] = { 0.0 };
         if (geometry_mode & G_LIGHTING_POSITIONAL) {
@@ -1658,6 +1742,8 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             int r = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[0];
             int g = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[1];
             int b = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[2];
+            float sun = 0.0f;  // how much of the light with shadows it gets
+            int lamps[3] = {}; // what the game's point lights add
 
             for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
                 float intensity = 0;
@@ -1705,6 +1791,13 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                     intensity /= 127.0f;
                 }
                 if (intensity > 0.0f) {
+                    if (room_lights && mRsp->current_lights[i].l.pad3 == POINT_LIGHT_MARK) {
+                        for (int j = 0; j < 3; j++) {
+                            lamps[j] += intensity * mRsp->current_lights[i].l.col[j];
+                        }
+                        continue;
+                    }
+                    sun = i == mCurrentShadowLight ? intensity : sun;
                     r += intensity * mRsp->current_lights[i].l.col[0];
                     g += intensity * mRsp->current_lights[i].l.col[1];
                     b += intensity * mRsp->current_lights[i].l.col[2];
@@ -1714,6 +1807,26 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.r = r > 255 ? 255 : r;
             d->color.g = g > 255 ? 255 : g;
             d->color.b = b > 255 ? 255 : b;
+            if (in_sun) {
+                const int color[3] = { r, g, b };
+                for (int j = 0; j < 3; j++) {
+                    const float lost = sun * mRsp->current_lights[std::max(mCurrentShadowLight, 0)].l.col[j];
+                    d->lit.sun[j] = (std::min(color[j], 255) - std::clamp(color[j] - lost, 0.0f, 255.0f)) / 255.0f *
+                                    mShadowStrength;
+                }
+            }
+
+            if (room_lights) {
+                uint8_t* color[3] = { &d->color.r, &d->color.g, &d->color.b };
+                for (int j = 0; j < 3; j++) {
+                    d->lit.shade[j] = *color[j] / 255.0f;
+                    // Until the shader for the lights of the room is ready, it shows the colour with the game's lights.
+                    *color[j] = lights != 0 ? std::min(*color[j] + lamps[j], 255) : *color[j];
+                    d->lit.lamps[j] = *color[j] / 255.0f - d->lit.shade[j];
+                    d->lit.facing[j] =
+                        vn->n[0] * to_world[0][j] + vn->n[1] * to_world[1][j] + vn->n[2] * to_world[2][j];
+                }
+            }
 
             if (geometry_mode & G_TEXTURE_GEN) {
                 float dotx = 0, doty = 0;
@@ -1750,6 +1863,18 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.r = v->cn[0];
             d->color.g = v->cn[1];
             d->color.b = v->cn[2];
+            if (sAmbientBoost > 0.0f && (mRsp->extra_geometry_mode & G_EX_STATIC_GEOMETRY) != 0) {
+                BrightenDarkColor(d->color);
+            }
+        }
+
+        if (mPointLights == PointLights::On && !room_lights) {
+            // It may share a triangle with others that these lights reach.
+            const uint8_t color[3] = { d->color.r, d->color.g, d->color.b };
+            for (int j = 0; j < 3; j++) {
+                d->lit.shade[j] = color[j] / 255.0f;
+                d->lit.lamps[j] = d->lit.facing[j] = 0.0f;
+            }
         }
 
         d->u = U;
@@ -2085,7 +2210,9 @@ void Interpreter::PrepareTriState(bool is_rect) {
     ts.use_grayscale = use_grayscale;
     ts.is_rect = is_rect;
     ts.per_triangle_input = false;
+    ts.shade_inputs = 0;
     for (int j = 0; j < ts.numInputs; j++) {
+        ts.shade_inputs |= comb->shader_input_mapping[0][j] == G_CCMUX_SHADE ? 1 << j : 0;
         for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
             ts.per_triangle_input |=
                 comb->shader_input_mapping[k][j] == G_CCMUX_LOD_FRACTION && (mRdp->other_mode_l & G_TL_LOD);
@@ -2281,6 +2408,10 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     struct LoadedVertex* v3 = &mRsp->loaded_vertices[vtx3_idx];
     struct LoadedVertex* v_arr[3] = { v1, v2, v3 };
 
+    if (mRecordShadows && !is_rect) {
+        RecordShadowTriangle(v_arr);
+    }
+
     // if (rand()%2) return;
 
     if (v1->clip_rej & v2->clip_rej & v3->clip_rej) {
@@ -2331,6 +2462,27 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     if (!ts.valid || is_rect) {
         PrepareTriState(is_rect);
         ts.valid = !is_rect;
+    }
+
+    const bool in_sun = !is_rect && (v1->in_sun || v2->in_sun || v3->in_sun);
+    uint32_t lights = is_rect ? 0 : v1->lights | v2->lights | v3->lights;
+    const uint8_t shade_inputs = in_sun || lights != 0 ? ts.shade_inputs : 0;
+    lights = shade_inputs != 0 ? lights : 0;
+    if (shade_inputs != mBufShadeInputs || (lights != 0) != (mBufLights != 0)) {
+        Flush();
+        mBufShadeInputs = shade_inputs;
+        mBufLights = 0;
+    }
+    if (shade_inputs != 0) {
+        mBufSun |= in_sun;
+        mBufLights |= lights;
+        static_assert(sizeof(LoadedVertex::lit) == ShadowedTriangles::LIT_FLOATS * sizeof(float));
+        mBufShadows.resize(MAX_TRI_BUFFER * 3 * ShadowedTriangles::LIT_FLOATS);
+        const size_t floats = lights != 0 ? ShadowedTriangles::LIT_FLOATS : ShadowedTriangles::SUN_FLOATS;
+        for (const LoadedVertex* vtx : v_arr) {
+            memcpy(&mBufShadows[mBufShadowsLen], &vtx->lit, floats * sizeof(float));
+            mBufShadowsLen += floats;
+        }
     }
 
     if (ts.per_triangle_input) {
@@ -3879,6 +4031,59 @@ void Interpreter::DropChangedStaticRuns() {
     }
 }
 
+// The normals of the surfaces themselves. Triangles that touch share them, unless they meet in an edge of more than 45
+// degrees.
+static void AddNormals(std::vector<StaticMeshVertex>& vertices, const std::vector<uint32_t>& indices) {
+    using Vector = std::array<float, 3>;
+    const auto dot = [](const Vector& a, const Vector& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const auto add = [](Vector& to, const Vector& v) {
+        for (int i = 0; i < 3; i++) {
+            to[i] += v[i];
+        }
+    };
+    std::vector<Vector> faces(indices.size() / 3), own(vertices.size());
+    for (size_t f = 0; f < faces.size(); f++) {
+        const float* p[3];
+        for (int i = 0; i < 3; i++) {
+            p[i] = vertices[indices[f * 3 + i]].pos;
+        }
+        for (int i = 0; i < 3; i++) {
+            const int j = (i + 1) % 3, k = (i + 2) % 3;
+            faces[f][i] = (p[1][j] - p[0][j]) * (p[2][k] - p[0][k]) - (p[1][k] - p[0][k]) * (p[2][j] - p[0][j]);
+        }
+        for (int i = 0; i < 3; i++) {
+            add(own[indices[f * 3 + i]], faces[f]);
+        }
+    }
+
+    const auto position = [&](uint32_t corner) {
+        const float* p = vertices[indices[corner]].pos;
+        return Vector{ p[0], p[1], p[2] };
+    };
+    std::vector<uint32_t> corners(indices.size());
+    std::iota(corners.begin(), corners.end(), 0);
+    std::sort(corners.begin(), corners.end(), [&](uint32_t a, uint32_t b) { return position(a) < position(b); });
+    for (size_t begin = 0, end; begin < corners.size(); begin = end) {
+        for (end = begin + 1; end < corners.size() && position(corners[end]) == position(corners[begin]); end++) {}
+        for (size_t c = begin; c < end; c++) {
+            const uint32_t vertex = indices[corners[c]];
+            const Vector& mine = own[vertex];
+            Vector sum{};
+            for (size_t other = begin; other < end; other++) {
+                const Vector& face = faces[corners[other] / 3];
+                const float along = dot(face, mine);
+                if (along > 0.0f && along * along >= 0.5f * dot(face, face) * dot(mine, mine)) {
+                    add(sum, face);
+                }
+            }
+            const float length = std::sqrt(dot(sum, sum));
+            for (int i = 0; i < 3; i++) {
+                vertices[vertex].normal[i] = length > 0.0f ? (int8_t)std::lround(sum[i] / length * 127.0f) : 0;
+            }
+        }
+    }
+}
+
 // Reads the run that starts at cmd and uploads it. It ends at the first command that is neither a vertex load nor a
 // triangle, which is where the state could change. The vertices stay as they are in the resource: position in model
 // space, colour or normal, and texture coordinates after the RSP texture scale. Everything that depends on the frame is
@@ -3955,6 +4160,7 @@ StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
         return run;
     }
 
+    AddNormals(vertices, indices);
     // The bounds let DrawStaticRun skip runs that are out of view.
     std::fill(std::begin(run.lo), std::end(run.lo), std::numeric_limits<float>::max());
     std::fill(std::begin(run.hi), std::end(run.hi), std::numeric_limits<float>::lowest());
@@ -3966,6 +4172,23 @@ StaticRun Interpreter::BuildStaticRun(F3DGfx* cmd) {
     }
     run.mesh = mRapi->CreateStaticMesh(vertices.data(), vertices.size(), indices.data(), indices.size());
     return run;
+}
+
+// Scale and offset from the coordinates of the vertices to those of the texture, and the largest s and t
+void Interpreter::FillTextureCoordinates(int t, float uv[4], float texClamp[4]) const {
+    const TriState& ts = mTriState;
+    const auto& tile = mRdp->texture_tile[ts.effective_tile[t]];
+    const auto shift_scale = [](int shift) {
+        return shift == 0 ? 1.0f : shift <= 10 ? 1.0f / (1 << shift) : (float)(1 << (16 - shift));
+    };
+    // Linear filter adds 0.5f to the coordinates
+    const float half = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT ? 0.5f : 0.0f;
+    uv[0] = shift_scale(tile.shifts) / 32.0f / ts.tex_width[t];
+    uv[1] = shift_scale(tile.shiftt) / 32.0f / ts.tex_height[t];
+    uv[2] = (half - tile.uls / 4.0f) / ts.tex_width[t];
+    uv[3] = (half - tile.ult / 4.0f) / ts.tex_height[t];
+    texClamp[0] = (ts.tex_width2[t] - 0.5f) / ts.tex_width[t];
+    texClamp[1] = (ts.tex_height2[t] - 0.5f) / ts.tex_height[t];
 }
 
 // The parts of GfxSpVertex and PackVertex that are the same for every vertex of a draw. The static vertex shaders do
@@ -4008,18 +4231,7 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
         if (!ts.usedTextures[t]) {
             continue;
         }
-        const auto& tile = mRdp->texture_tile[ts.effective_tile[t]];
-        const auto shift_scale = [](int shift) {
-            return shift == 0 ? 1.0f : shift <= 10 ? 1.0f / (1 << shift) : (float)(1 << (16 - shift));
-        };
-        // Linear filter adds 0.5f to the coordinates
-        const float half = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT ? 0.5f : 0.0f;
-        c.uv[t][0] = shift_scale(tile.shifts) / 32.0f / ts.tex_width[t];
-        c.uv[t][1] = shift_scale(tile.shiftt) / 32.0f / ts.tex_height[t];
-        c.uv[t][2] = (half - tile.uls / 4.0f) / ts.tex_width[t];
-        c.uv[t][3] = (half - tile.ult / 4.0f) / ts.tex_height[t];
-        c.texClamp[t][0] = (ts.tex_width2[t] - 0.5f) / ts.tex_width[t];
-        c.texClamp[t][1] = (ts.tex_height2[t] - 0.5f) / ts.tex_height[t];
+        FillTextureCoordinates(t, c.uv[t], c.texClamp[t]);
     }
 
     // Lights: the last one is the ambient light. Their directions are in model space already (UpdateLightCoeffs).
@@ -4038,6 +4250,8 @@ void Interpreter::FillStaticConstants(StaticMeshConstants& c) const {
             }
             set_color(c.lightColor[j], mRsp->current_lights[j]);
         }
+    } else {
+        c.ambient[0] = c.ambient[1] = c.ambient[2] = sAmbientBoost;
     }
 
     // Inputs of the colour combiner: the shader works out input + inputShade * shade. An input is either the same for
@@ -4076,6 +4290,539 @@ bool Interpreter::CanLightStaticRuns() const {
                         [](const F3DLight& light) { return light.p.unk3 != 0; });
 }
 
+// ---- Shadows of the sun or moon ----------------------------------------------------------------------------------
+
+constexpr float SHADOW_DISTANCE[SHADOW_CASCADES] = { 400.0f, 1300.0f, 4000.0f, 12000.0f }; // how far each map reaches
+constexpr int SHADOW_MAP_STEP = 256;                                                       // texels
+constexpr size_t MOVING_BOUNDS_CORNERS = 3 * 64;
+constexpr size_t MAX_SHADOW_TRIANGLES = 60000;     // of shapes that move
+static std::atomic<float> sShownSunShadows = 0.0f; // strength in the last frame, 0 = none
+
+static bool InvertMatrix(const float in[4][4], float out[4][4]) {
+    double m[4][8];
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            m[i][j] = in[i][j];
+            m[i][j + 4] = i == j;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        int pivot = i;
+        for (int j = i + 1; j < 4; j++) {
+            pivot = std::abs(m[j][i]) > std::abs(m[pivot][i]) ? j : pivot;
+        }
+        if (std::abs(m[pivot][i]) < 1e-12) {
+            return false;
+        }
+        std::swap(m[i], m[pivot]);
+        for (int j = 0; j < 4; j++) {
+            const double f = j == i ? 0.0 : m[j][i] / m[i][i];
+            for (int k = i; k < 8; k++) {
+                m[j][k] -= f * m[i][k];
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            out[i][j] = (float)(m[i][j + 4] / m[i][i]);
+        }
+    }
+    return true;
+}
+
+// Called for the first lit run of a frame, when the camera and the lights are known: draws the shadow maps.
+bool Interpreter::PrepareSunShadows() {
+    mSunShadows = SunShadows::Off;
+    if (!mRapi->SupportsSunShadows()) {
+        return false;
+    }
+
+    // The game keeps the view in the projection matrix, so the lights and the modelview matrix are in world space.
+    // The sun and the moon stand opposite each other. The one above the horizon casts the shadows.
+    float to_light[3];
+    float best = 0.0f;
+    for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
+        const F3DLight_t& light = mRsp->current_lights[i].l;
+        float dir[3] = { (float)light.dir[0], (float)light.dir[1], (float)light.dir[2] };
+        if (dir[0] == 0 && dir[1] == 0 && dir[2] == 0) {
+            continue;
+        }
+        NormalizeVector(dir);
+        const float weight = dir[1] * (light.col[0] + light.col[1] + light.col[2]);
+        if (weight > best) {
+            best = weight;
+            mShadowLight = i;
+            memcpy(mShadowLightDir, light.dir, sizeof(mShadowLightDir));
+            memcpy(to_light, dir, sizeof(dir));
+        }
+    }
+    float inverse[4][4];
+    if (best <= 0.0f || !InvertMatrix(mRsp->P_matrix, inverse)) {
+        return false;
+    }
+    // Shadows get endless near the horizon, where one light takes over from the other: fade them out before that.
+    mShadowStrength = std::clamp((to_light[1] - 0.08f) / 0.2f, 0.0f, 1.0f);
+    if (mShadowStrength == 0.0f) {
+        return false;
+    }
+    memcpy(mShadowViewProjection, mRsp->P_matrix, sizeof(mShadowViewProjection));
+    mSunShadows = SunShadows::On;
+    mRecordShadows = true;
+    mRsp->lights_changed = true; // UpdateLightCoeffs looks for the one with shadows
+
+    // The corners of what the camera sees, at the near and the far plane
+    float corners[2][4][3], depth[2];
+    const float half_width = 1.0f / AdjXForAspectRatio(1.0f);
+    for (int far_plane = 0; far_plane < 2; far_plane++) {
+        for (int i = 0; i < 4; i++) {
+            const float clip[4] = { i & 1 ? half_width : -half_width, i & 2 ? 1.0f : -1.0f, far_plane ? 1.0f : -1.0f,
+                                    1.0f };
+            float p[4];
+            for (int j = 0; j < 4; j++) {
+                p[j] = clip[0] * inverse[0][j] + clip[1] * inverse[1][j] + clip[2] * inverse[2][j] +
+                       clip[3] * inverse[3][j];
+            }
+            for (int j = 0; j < 3; j++) {
+                corners[far_plane][i][j] = p[j] / p[3];
+            }
+            depth[far_plane] = 1.0f / p[3];
+        }
+    }
+
+    const float up[3] = { std::abs(to_light[1]) > 0.9f ? 1.0f : 0.0f, std::abs(to_light[1]) > 0.9f ? 0.0f : 1.0f, 0 };
+    float axis[3][3]; // right, up and towards the light
+    memcpy(axis[2], to_light, sizeof(to_light));
+    const auto cross = [](float out[3], const float a[3], const float b[3]) {
+        for (int i = 0; i < 3; i++) {
+            out[i] = a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3];
+        }
+    };
+    cross(axis[0], up, axis[2]);
+    NormalizeVector(axis[0]);
+    cross(axis[1], axis[2], axis[0]);
+    const auto dot = [](const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+
+    // How far a box reaches in this direction
+    const auto along = [](const float direction[3], const auto& box) {
+        std::pair<float, float> result{};
+        for (int i = 0; i < 3; i++) {
+            const float a0 = direction[i] * box.lo[i], a1 = direction[i] * box.hi[i];
+            result.first += std::min(a0, a1);
+            result.second += std::max(a0, a1);
+        }
+        return result;
+    };
+    // Where every caster lies as the light sees it
+    std::vector<Bounds> bounds;
+    std::vector<const ShadowCaster*> all;
+    float highest = std::numeric_limits<float>::lowest(), lowest = std::numeric_limits<float>::max();
+    for (const ShadowCaster& caster : mLastShadowCasters) {
+        if (!caster.sun) {
+            continue;
+        }
+        all.push_back(&caster);
+        Bounds& b = bounds.emplace_back();
+        for (int i = 0; i < 3; i++) {
+            std::tie(b.lo[i], b.hi[i]) = along(axis[i], caster);
+        }
+        highest = std::max(highest, b.hi[2]);
+        lowest = std::min(lowest, b.lo[2]);
+    }
+    if (bounds.empty()) {
+        highest = lowest = 0.0f;
+    }
+    constexpr float MOST = std::numeric_limits<float>::max();
+    Bounds moving = { { MOST, MOST }, { -MOST, -MOST } };
+    for (const Bounds& box : mLastMovingBounds) {
+        for (int i = 0; i < 2; i++) {
+            const auto [lo, hi] = along(axis[i], box);
+            moving.lo[i] = std::min(moving.lo[i], lo);
+            moving.hi[i] = std::max(moving.hi[i], hi);
+        }
+    }
+
+    ShadowConstants c{};
+    std::vector<const ShadowCaster*> casters[SHADOW_CASCADES];
+    memcpy(c.toLight, to_light, sizeof(to_light));
+    c.toLight[3] = (float)SHADOW_MAP_SIZE;
+    for (int cascade = 0; cascade < SHADOW_CASCADES; cascade++) {
+        // A ball around this cascade's part of the view keeps its size when the camera turns. The map is a little
+        // larger than that and follows in steps of many texels: it can stay as it is for as long as possible, and the
+        // edges of the shadows don't crawl.
+        const float from = cascade == 0 ? depth[0] : SHADOW_DISTANCE[cascade - 1] * 0.9f;
+        float points[8][3], center[3] = {};
+        for (int i = 0; i < 8; i++) {
+            const float t = ((i < 4 ? from : SHADOW_DISTANCE[cascade]) - depth[0]) / (depth[1] - depth[0]);
+            for (int j = 0; j < 3; j++) {
+                points[i][j] = corners[0][i & 3][j] + (corners[1][i & 3][j] - corners[0][i & 3][j]) * t;
+                center[j] += points[i][j] / 8.0f;
+            }
+        }
+        float radius = 0.0f;
+        for (const auto& p : points) {
+            const float d[3] = { p[0] - center[0], p[1] - center[1], p[2] - center[2] };
+            radius = std::max(radius, std::sqrt(dot(d, d)));
+        }
+        radius = std::ceil(radius / 16.0f) * 16.0f;
+        const float texel = 2.0f * radius / (SHADOW_MAP_SIZE - SHADOW_MAP_STEP - 8);
+        const float size = texel * SHADOW_MAP_SIZE;
+        const float step = texel * SHADOW_MAP_STEP;
+        const float x = std::round(dot(center, axis[0]) / step) * step - size / 2;
+        const float y = std::round(dot(center, axis[1]) / step) * step - size / 2;
+        // Every map holds the whole height of the scene.
+        const float back = lowest - 1.0f;
+        const float front = highest + 1.0f;
+        for (int j = 0; j < 3; j++) {
+            c.toMap[cascade][0][j] = axis[0][j] / size;
+            c.toMap[cascade][1][j] = -axis[1][j] / size;
+            c.toMap[cascade][2][j] = -axis[2][j] / (front - back);
+        }
+        c.toMap[cascade][0][3] = -x / size;
+        c.toMap[cascade][1][3] = 1.0f + y / size;
+        c.toMap[cascade][2][3] = front / (front - back);
+        c.texel[cascade] = texel;
+
+        if (cascade < MOVING_SHADOW_CASCADES) {
+            // A few texels more than the triangles need, for the soft edge
+            const float border = 4.0f * texel;
+            float* part = c.moving[cascade];
+            part[0] = std::max((moving.lo[0] - border - x) / size, 0.0f);
+            part[1] = std::max(1.0f - (moving.hi[1] + border - y) / size, 0.0f);
+            part[2] = std::min((moving.hi[0] + border - x) / size, 1.0f);
+            part[3] = std::min(1.0f - (moving.lo[1] - border - y) / size, 1.0f);
+        }
+
+        for (size_t i = 0; i < bounds.size(); i++) {
+            const Bounds& b = bounds[i];
+            if (b.hi[0] > x && b.lo[0] < x + size && b.hi[1] > y && b.lo[1] < y + size) {
+                casters[cascade].push_back(all[i]);
+            }
+        }
+    }
+    Flush();
+    mRapi->DrawShadowMaps(c, casters, mLastMovingShadows);
+    return true;
+}
+
+// ---- Torches and other lights on static runs --------------------------------------------------------------------
+
+struct PointLight {
+    float position[3];
+    float reach;
+    float color[3];
+    int id;       // stays the same while the light exists
+    bool shadows; // may have some
+};
+static std::vector<PointLight> sPointLights;
+static std::vector<PointLight> sShownPointShadows; // those that cast shadows in the last frame, as strong as these were
+static bool sPointShadows = true;
+
+constexpr float SHADOW_LIGHT_FADE = 0.3f;
+
+// The brightest and nearest lights get shadows. They keep them until another one is clearly more important.
+void Interpreter::ChooseShadowLights(const float eye[3], float seconds) {
+    std::vector<std::pair<float, const PointLight*>> best;
+    for (const PointLight& light : sPointLights) {
+        if (!light.shadows || !sPointShadows) {
+            continue;
+        }
+        const float distance =
+            std::hypot(light.position[0] - eye[0], light.position[1] - eye[1], light.position[2] - eye[2]);
+        float weight = std::max({ light.color[0], light.color[1], light.color[2] }) * light.reach / (200.0f + distance);
+        if (std::any_of(mShadowLights.begin(), mShadowLights.end(), [&](const ShadowLight& shadows) {
+                return shadows.strength > 0.0f && shadows.id == light.id;
+            })) {
+            weight *= 1.5f;
+        }
+        best.emplace_back(weight, &light);
+    }
+    std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    best.resize(std::min(best.size(), mShadowLights.size()));
+
+    for (ShadowLight& shadows : mShadowLights) {
+        if (shadows.strength == 0.0f) {
+            continue;
+        }
+        const auto light = std::find_if(sPointLights.begin(), sPointLights.end(),
+                                        [&](const PointLight& light) { return light.id == shadows.id; });
+        if (light == sPointLights.end()) {
+            shadows.strength = 0.0f; // it is gone
+            continue;
+        }
+        std::copy_n(light->position, 3, shadows.position);
+        const auto it =
+            std::find_if(best.begin(), best.end(), [&](const auto& b) { return b.second->id == shadows.id; });
+        if (it != best.end()) {
+            shadows.strength = std::min(shadows.strength + seconds / SHADOW_LIGHT_FADE, 1.0f);
+            best.erase(it);
+        } else {
+            shadows.strength = std::max(shadows.strength - seconds / SHADOW_LIGHT_FADE, 0.0f);
+        }
+    }
+    for (const auto& b : best) {
+        const auto free = std::find_if(mShadowLights.begin(), mShadowLights.end(),
+                                       [](const ShadowLight& shadows) { return shadows.strength == 0.0f; });
+        if (free == mShadowLights.end()) {
+            break; // until another one has faded out
+        }
+        free->id = b.second->id;
+        std::copy_n(b.second->position, 3, free->position);
+        free->reach = 0.0f;
+        free->strength = std::clamp(seconds / SHADOW_LIGHT_FADE, 0.001f, 1.0f);
+    }
+}
+
+// Called for the first static run of a frame, when the camera is known: draws the shadow maps and sends the lights.
+void Interpreter::PreparePointLights() {
+    mPointLights = PointLights::Off;
+    sShownPointShadows.clear();
+    if (sPointLights.empty() || !mRapi->SupportsPointLights()) {
+        return;
+    }
+    PointLightConstants c{};
+    // The game keeps the view in the projection matrix. The camera is the one point with x, y and w = 0.
+    float inverse[4][4];
+    if (!InvertMatrix(mRsp->P_matrix, inverse) || inverse[2][3] == 0.0f) {
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        c.eye[i] = inverse[2][i] / inverse[2][3];
+    }
+    mPointLights = PointLights::On;
+    memcpy(mShadowViewProjection, mRsp->P_matrix, sizeof(mShadowViewProjection));
+    mRecordShadows |= sPointShadows;
+
+    const auto now = std::chrono::steady_clock::now();
+    ChooseShadowLights(c.eye, std::min(std::chrono::duration<float>(now - mShadowLightsTime).count(), 0.5f));
+    mShadowLightsTime = now;
+
+    for (size_t i = 0; i < sPointLights.size(); i++) {
+        std::copy_n(sPointLights[i].position, 3, c.position[i]);
+        c.position[i][3] = sPointLights[i].reach;
+        std::copy_n(sPointLights[i].color, 3, c.color[i]);
+    }
+
+    std::vector<PointShadowMap> maps;
+    for (size_t number = 0; number < mShadowLights.size(); number++) {
+        ShadowLight& shadows = mShadowLights[number];
+        for (size_t i = 0; i < sPointLights.size() && shadows.strength > 0.0f; i++) {
+            if (shadows.id != sPointLights[i].id) {
+                continue;
+            }
+            c.color[i][3] = (float)(number + 1);
+            // The reach of a flame flickers. The maps shouldn't be drawn again for that.
+            if (sPointLights[i].reach > shadows.reach || sPointLights[i].reach < shadows.reach * 0.6f) {
+                shadows.reach = sPointLights[i].reach * 1.2f;
+            }
+        }
+        if (shadows.strength > 0.0f) {
+            const auto light = std::find_if(sPointLights.begin(), sPointLights.end(),
+                                            [&](const PointLight& light) { return light.id == shadows.id; });
+            PointLight& shown = sShownPointShadows.emplace_back(*light);
+            std::for_each_n(shown.color, 3, [&](float& color) { color *= shadows.strength; });
+            c.shadows[number][0] = shadows.strength;
+            c.shadows[number][1] = (float)AddPointShadowMaps(shadows, (int)number * 6, maps);
+        }
+    }
+    if (!maps.empty()) {
+        Flush();
+        mRapi->DrawPointShadowMaps(maps, mLastMovingShadows);
+    }
+    mRapi->SetPointLights(c);
+}
+
+// Adds the six maps of a light, and returns which of them have moving things, as bits.
+uint32_t Interpreter::AddPointShadowMaps(const ShadowLight& light, int first, std::vector<PointShadowMap>& maps) const {
+    // Half the width of a map at distance 1
+    constexpr float HALF = POINT_SHADOW_MAP_SIZE / (POINT_SHADOW_MAP_SIZE - 2.0f * POINT_SHADOW_BORDER);
+    uint32_t moving = 0;
+    for (int side = 0; side < 6; side++) {
+        PointShadowMap& map = maps.emplace_back();
+        map.map = first + side;
+        map.reach = light.reach;
+        map.firstMoving = map.numMoving = 0;
+        const int axis = side / 2, across = (axis + 1) % 3, down = (axis + 2) % 3;
+        const float sign = side & 1 ? -1.0f : 1.0f;
+        memset(map.toClip, 0, sizeof(map.toClip));
+        map.toClip[0][across] = 1.0f / HALF;
+        map.toClip[0][3] = -light.position[across] / HALF;
+        map.toClip[1][down] = -1.0f / HALF;
+        map.toClip[1][3] = light.position[down] / HALF;
+        map.toClip[2][3] = POINT_SHADOW_NEAR;
+        map.toClip[3][axis] = sign;
+        map.toClip[3][3] = -sign * light.position[axis];
+
+        // Whether something in this box can cast a shadow on this side
+        const auto reaches = [&](const auto& box) {
+            float lo[3], hi[3], distance = 0.0f;
+            for (int i = 0; i < 3; i++) {
+                lo[i] = box.lo[i] - light.position[i];
+                hi[i] = box.hi[i] - light.position[i];
+                const float d = std::max({ lo[i], -hi[i], 0.0f });
+                distance += d * d;
+            }
+            const float deepest = (sign > 0.0f ? hi[axis] : -lo[axis]) * HALF;
+            return distance < light.reach * light.reach && deepest > 0.0f && lo[across] < deepest &&
+                   -hi[across] < deepest && lo[down] < deepest && -hi[down] < deepest;
+        };
+        for (const ShadowCaster& caster : mLastShadowCasters) {
+            if (reaches(caster)) {
+                map.casters.push_back(&caster);
+            }
+        }
+        size_t end = 0;
+        for (size_t i = 0; i < mLastMovingBounds.size(); i++) {
+            if (reaches(mLastMovingBounds[i])) {
+                map.firstMoving = end == 0 ? i * MOVING_BOUNDS_CORNERS : map.firstMoving;
+                end = std::min((i + 1) * MOVING_BOUNDS_CORNERS, mLastMovingShadows.NumCorners());
+            }
+        }
+        if (end != 0) {
+            map.numMoving = end - map.firstMoving;
+            moving |= 1u << side;
+        }
+    }
+    return moving;
+}
+
+// One bit per light that reaches something in these bounds
+uint32_t Interpreter::PointLightsReaching(const float lo[3], const float hi[3]) const {
+    uint32_t reaching = 0;
+    for (size_t i = 0; i < sPointLights.size(); i++) {
+        const PointLight& light = sPointLights[i];
+        float distance = 0.0f;
+        for (int j = 0; j < 3; j++) {
+            const float d = std::max({ lo[j] - light.position[j], light.position[j] - hi[j], 0.0f });
+            distance += d * d;
+        }
+        reaching |= distance < light.reach * light.reach ? 1u << i : 0;
+    }
+    return reaching;
+}
+
+// The triangle state has to be prepared.
+void Interpreter::RecordShadowCaster(const StaticRun& run, bool sun) {
+    const TriState& ts = mTriState;
+    const bool cutout = ts.use_alpha && (mRdp->other_mode_l & CVG_X_ALPHA) == CVG_X_ALPHA;
+    if ((mRdp->other_mode_l & Z_UPD) == 0 || (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_DEC ||
+        (ts.use_alpha && !cutout)) {
+        return;
+    }
+
+    ShadowCaster& caster = mShadowCasters.emplace_back();
+    caster = {};
+    caster.mesh = run.mesh;
+    caster.sun = sun;
+    caster.texture = cutout ? FillCasterTexture(caster.uv, caster.texClamp) : -1;
+    FillWorldMatrix(run, caster.world, caster.lo, caster.hi);
+}
+
+// What ShadowCaster needs to know about the texture that cuts out the current shape. Returns the texture or -1.
+int64_t Interpreter::FillCasterTexture(float uv[4], float texClamp[4]) const {
+    const TriState& ts = mTriState;
+    const int t = ts.comb->alphaTexture;
+    if (t < 0 || !ts.usedTextures[t] || mRenderingState.mTextures[t] == nullptr) {
+        return -1;
+    }
+    FillTextureCoordinates(t, uv, texClamp);
+    for (int i = 0; i < 2; i++) {
+        texClamp[2 + i] = ts.tm & (1 << (2 * t + i)) ? 1.0f : 0.0f;
+        texClamp[i] = texClamp[2 + i] != 0.0f ? texClamp[i] : 0.0f;
+    }
+    return mRenderingState.mTextures[t]->second.texture_id;
+}
+
+// The current matrix from the model to the world, and the bounds of the run there
+void Interpreter::FillWorldMatrix(const StaticRun& run, float world[3][4], float lo[3], float hi[3]) const {
+    const float(*mtx)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
+    for (int i = 0; i < 3; i++) {
+        lo[i] = hi[i] = world[i][3] = mtx[3][i];
+        for (int j = 0; j < 3; j++) {
+            world[i][j] = mtx[j][i];
+            lo[i] += std::min(run.lo[j] * mtx[j][i], run.hi[j] * mtx[j][i]);
+            hi[i] += std::max(run.lo[j] * mtx[j][i], run.hi[j] * mtx[j][i]);
+        }
+    }
+}
+
+// Characters, enemies and other things that go through GfxSpTri1. What blends into the picture is mostly smoke, light
+// and water and casts no shadow. The game sets G_EX_SUN_SHADOWS for the rest, such as leaves.
+void Interpreter::RecordShadowTriangle(const LoadedVertex* const v[3]) {
+    const uint32_t mode = mRdp->other_mode_l;
+    const bool solid = (mRsp->extra_geometry_mode & G_EX_SUN_SHADOWS) != 0;
+    const bool blends = ((mode & (3 << 20)) == (G_BL_CLR_MEM << 20) && (mode & (3 << 16)) == (G_BL_1MA << 16)) ||
+                        ((mode & (3 << 22)) == (G_BL_CLR_MEM << 22) && (mode & (3 << 18)) == (G_BL_1MA << 18));
+    if ((mRsp->geometry_mode & G_ZBUFFER) == 0 || (mode & ZMODE_DEC) == ZMODE_DEC ||
+        (((mode & Z_UPD) == 0 || blends) && !solid) || mMovingShadows.NumCorners() >= MAX_SHADOW_TRIANGLES * 3 ||
+        // Menus and things in front of the camera have their own
+        memcmp(mRsp->P_matrix, mShadowViewProjection, sizeof(mShadowViewProjection)) != 0) {
+        return;
+    }
+
+    std::vector<MovingShadowCasters::Part>& parts = mMovingShadows.parts;
+    if (blends || (mode & CVG_X_ALPHA) != 0) {
+        if (!mTriState.valid) {
+            PrepareTriState(false);
+        }
+        if (parts.empty() || mMovingShadowState != mTriState.generation) {
+            MovingShadowCasters::Part part{ mMovingShadows.NumCorners() };
+            part.texture = FillCasterTexture(mMovingShadowUv, part.texClamp);
+            parts.push_back(part);
+            mMovingShadowState = mTriState.generation;
+        }
+    } else if (parts.empty() || parts.back().texture >= 0) {
+        parts.push_back({ mMovingShadows.NumCorners(), 0, -1 });
+        mMovingShadowState = 0;
+    }
+    parts.back().count += 3;
+    const float* uv = mMovingShadowUv;
+    for (int i = 0; i < 3; i++) {
+        mMovingShadows.corners.insert(mMovingShadows.corners.end(),
+                                      { v[i]->lit.world[0], v[i]->lit.world[1], v[i]->lit.world[2],
+                                        v[i]->u * uv[0] + uv[2], v[i]->v * uv[1] + uv[3] });
+    }
+}
+
+// Takes over the triangles of the frame that ends. Those with the same texture are put together: every tree of a forest
+// would need a draw of its own otherwise.
+void Interpreter::GroupMovingShadows() {
+    std::vector<MovingShadowCasters::Part>& parts = mMovingShadows.parts;
+    const auto before = [](const MovingShadowCasters::Part& a, const MovingShadowCasters::Part& b) {
+        return a.texture != b.texture ? a.texture < b.texture : memcmp(a.texClamp, b.texClamp, sizeof(a.texClamp)) < 0;
+    };
+    std::stable_sort(parts.begin(), parts.end(), before);
+    mLastMovingShadows.corners.clear();
+    mLastMovingShadows.parts.clear();
+    for (const MovingShadowCasters::Part& part : parts) {
+        if (mLastMovingShadows.parts.empty() || before(mLastMovingShadows.parts.back(), part)) {
+            mLastMovingShadows.parts.push_back(part);
+            mLastMovingShadows.parts.back().first = mLastMovingShadows.NumCorners();
+            mLastMovingShadows.parts.back().count = 0;
+        }
+        mLastMovingShadows.parts.back().count += part.count;
+        const auto from = mMovingShadows.corners.begin() + part.first * MovingShadowCasters::FLOATS;
+        mLastMovingShadows.corners.insert(mLastMovingShadows.corners.end(), from,
+                                          from + part.count * MovingShadowCasters::FLOATS);
+    }
+    mMovingShadows.corners.clear();
+    parts.clear();
+
+    mLastMovingBounds.clear();
+    const std::vector<float>& corners = mLastMovingShadows.corners;
+    constexpr size_t STEP = MOVING_BOUNDS_CORNERS * MovingShadowCasters::FLOATS;
+    for (size_t begin = 0; begin < corners.size(); begin += STEP) {
+        const float* corner = &corners[begin];
+        float x[2] = { corner[0], corner[0] }, y[2] = { corner[1], corner[1] }, z[2] = { corner[2], corner[2] };
+        const float* end = corner + std::min(STEP, corners.size() - begin);
+        for (; corner < end; corner += MovingShadowCasters::FLOATS) {
+            x[0] = std::min(x[0], corner[0]), x[1] = std::max(x[1], corner[0]);
+            y[0] = std::min(y[0], corner[1]), y[1] = std::max(y[1], corner[1]);
+            z[0] = std::min(z[0], corner[2]), z[1] = std::max(z[1], corner[2]);
+        }
+        mLastMovingBounds.push_back({ { x[0], y[0], z[0] }, { x[1], y[1], z[1] } });
+    }
+}
+
 bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     // A custom shader brings its own vertex shader.
     if (!mStaticGeometryEnabled || !mRapi->SupportsStaticMeshes() || ucode_handler_index != ucode_f3dex2 ||
@@ -4099,13 +4846,28 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
     auto it = mStaticRuns.find(key);
     if (it == mStaticRuns.end()) {
         sTrackChanges = true;
+        const FirstTimeWorkTimer timer(gFirstTimeWorks.meshes);
         it = mStaticRuns.emplace(key, BuildStaticRun(*cmd)).first;
     }
-    const StaticRun& run = it->second;
+    StaticRun& run = it->second;
     if (run.mesh == 0) {
         // Not suitable. Remember how far it goes, so that its other vertex loads don't start runs of their own.
         mClassicRun = { *cmd, run.end };
         return false;
+    }
+
+    const bool shadows = (mRsp->extra_geometry_mode & G_EX_SUN_SHADOWS) != 0 &&
+                         (mRsp->geometry_mode & G_LIGHTING) != 0 &&
+                         (mSunShadows == SunShadows::On || (mSunShadows == SunShadows::Unknown && PrepareSunShadows()));
+    if (mPointLights == PointLights::Unknown) {
+        PreparePointLights();
+    }
+    if (mRecordShadows) {
+        // Also for what the camera doesn't see: its shadow may still be in view.
+        if (!mTriState.valid) {
+            PrepareTriState(false);
+        }
+        RecordShadowCaster(run, shadows);
     }
 
     // Skip the run if all corners of its bounds lie on the wrong side of one clip plane (not near, see GfxSpVertex).
@@ -4126,7 +4888,16 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
 
     // Draw it, unless it is out of view or culls both sides.
     const uint32_t cull = mRsp->geometry_mode & get_attr(CULL_BOTH);
+    if (outside != 0 && !run.prepared) {
+        // The camera may turn towards it at any time.
+        if (!mTriState.valid) {
+            PrepareTriState(false);
+        }
+        mRapi->PrepareStaticMeshShaders(shadows);
+        run.prepared = true;
+    }
     if (outside == 0 && (cull == 0 || cull != get_attr(CULL_BOTH))) {
+        run.prepared = true;
         // Selects shader, textures, samplers, depth and blend state as for any triangle.
         if (!mTriState.valid) {
             PrepareTriState(false);
@@ -4139,6 +4910,17 @@ bool Interpreter::DrawStaticRun(F3DGfx** cmd) {
 
         StaticMeshConstants constants{};
         FillStaticConstants(constants);
+        if (shadows) {
+            constants.sunShadows[0] = (float)mShadowLight;
+            constants.sunShadows[1] = mShadowStrength;
+        }
+        if (shadows || mPointLights == PointLights::On) {
+            float lo[3], hi[3];
+            FillWorldMatrix(run, constants.world, lo, hi);
+            const uint32_t lights = mPointLights == PointLights::On ? PointLightsReaching(lo, hi) : 0;
+            constants.sunShadows[2] = (float)(lights & 0xFFFF);
+            constants.sunShadows[3] = (float)(lights >> 16);
+        }
         StaticMeshCull mesh_cull = StaticMeshCull::None;
         if (cull != 0) {
             const bool inverted = (mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0;
@@ -5663,9 +6445,41 @@ void Interpreter::RunGuiOnly() {
     }
 }
 
+// Called when a picture starts, for the one before
+void Interpreter::LogSlowPicture() {
+    const auto now = std::chrono::steady_clock::now();
+    const float time = std::chrono::duration<float, std::milli>(now - mPictureStart).count();
+    if (mUsualPictureTime == 0.0f) {
+        mUsualPictureTime = 1000.0f / 60.0f;
+    } else {
+        if (time > 12.0f && time > 3.0f * mUsualPictureTime) {
+            const FirstTimeWorks& w = gFirstTimeWorks;
+            SPDLOG_WARN(
+                "Slow picture: {:.1f} ms instead of {:.1f}. Drawing took {:.1f} ms. New in it: {} shaders {:.1f} "
+                "ms, {} textures {:.1f} ms, {} files {:.1f} ms, {} meshes {:.1f} ms",
+                time, mUsualPictureTime, mPictureDrawTime, w.shaders.count, w.shaders.ms, w.textures.count,
+                w.textures.ms, w.files.count, w.files.ms, w.meshes.count, w.meshes.ms);
+        }
+        mUsualPictureTime += (std::min(time, 3.0f * mUsualPictureTime) - mUsualPictureTime) * 0.05f;
+    }
+    mPictureStart = now;
+    gFirstTimeWorks = {};
+}
+
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+    LogSlowPicture();
     SpReset();
     DropChangedStaticRuns();
+    sShownSunShadows = mSunShadows == SunShadows::On ? mShadowStrength : 0.0f;
+    mSunShadows = SunShadows::Unknown;
+    if (mPointLights == PointLights::Unknown) {
+        sShownPointShadows.clear(); // there was no static run
+    }
+    mPointLights = PointLights::Unknown;
+    mRecordShadows = false;
+    mLastShadowCasters.swap(mShadowCasters);
+    mShadowCasters.clear();
+    GroupMovingShadows();
 
     mGetPixelDepthPending.clear();
     mGetPixelDepthCached.clear();
@@ -5727,6 +6541,8 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
 
         assert(0 && "active framebuffer was never reset back to original");
     }
+    mPictureDrawTime =
+        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - mPictureStart).count();
 }
 
 void Interpreter::EndFrame() {
@@ -6023,6 +6839,61 @@ extern "C" void gfx_texture_cache_clear() {
 
 extern "C" void gfx_static_geometry_changed(const void* data, size_t size) {
     Fast::Interpreter::StaticGeometryChanged(data, size);
+}
+
+// How strong the shadows of the sun or moon were in the last frame, 0 (none) to 1.
+extern "C" float gfx_sun_shadows_strength() {
+    return Fast::sShownSunShadows;
+}
+
+// How clearly the shadows of torches and other lights showed at this place in the last frame, 0 (not at all) to 1.
+extern "C" float gfx_point_light_shadows_strength(const float position[3]) {
+    float sum = 0.0f;
+    for (const Fast::PointLight& light : Fast::sShownPointShadows) {
+        // The brightness falls off as in WithPointLights in shaders/directx/default.shader.hlsl.
+        const float distance = std::hypot(position[0] - light.position[0], position[1] - light.position[1],
+                                          position[2] - light.position[2]);
+        const float x2 = distance * distance / (light.reach * light.reach);
+        if (x2 < 1.0f) {
+            const float edge = 1.0f - x2 * x2;
+            sum += std::max({ light.color[0], light.color[1], light.color[2] }) * edge * edge / (1.0f + 7.0f * x2);
+        }
+    }
+    const float t = std::clamp((sum - 0.05f) / 0.3f, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// The lights that shine on rooms, from now on. Every light has 8 values: its place in the world (x, y, z), how far it
+// reaches, its colour (r, g, b), where 1 is about a torch, and a number above 0 that is its own as long as it exists,
+// negative while it may not cast shadows. At most 32 lights.
+extern "C" void gfx_set_point_lights(const float* values, size_t count) {
+    Fast::sPointLights.assign(std::min(count, (size_t)Fast::MAX_POINT_LIGHTS), {});
+    for (Fast::PointLight& light : Fast::sPointLights) {
+        std::copy_n(values, 3, light.position);
+        light.reach = values[3];
+        std::copy_n(values + 4, 3, light.color);
+        light.id = (int)std::abs(values[7]);
+        light.shadows = values[7] > 0.0f;
+        values += 8;
+    }
+}
+
+// Whether these lights cast shadows. Only the few that matter most do.
+extern "C" void gfx_set_point_light_shadows(bool on) {
+    Fast::sPointShadows = on;
+}
+
+// How much brighter the dark parts of rooms without lighting get, 0 (not at all) to 1.
+extern "C" void gfx_set_ambient_boost(float level) {
+    Fast::sAmbientBoost = std::clamp(level, 0.0f, 1.0f);
+}
+
+// What the graphics card needs for a frame and, as part of that, for the shadow maps, in milliseconds. 0 = unknown
+extern "C" void gfx_get_gpu_times(float* frame, float* shadow_maps) {
+    *frame = *shadow_maps = 0.0f;
+    if (auto instance = Fast::mInstance.lock(); instance != nullptr && instance->mRapi != nullptr) {
+        instance->mRapi->GetGpuTimes(*frame, *shadow_maps);
+    }
 }
 
 extern "C" void gfx_shader_cache_clear() {

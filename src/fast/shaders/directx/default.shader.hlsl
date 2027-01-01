@@ -46,6 +46,16 @@ float4 grayscale : GRAYSCALE;
         @{update_floats(3)}
     @end
 @end
+@if(o_sun_shadows || o_point_lights)
+    float3 world : WORLDPOS;
+@end
+@if(o_sun_shadows)
+    float3 sun : SUNLIGHT; // what the vertex colour loses in the shadow
+@end
+@if(o_point_lights)
+    float3 shade : SHADE; // the vertex colour
+    float3 facing : FACING; // the normal in the world
+@end
 };
 
 @if(o_textures[0]) 
@@ -67,6 +77,206 @@ cbuffer PerFrameCB : register(b0) {
     uint noise_frame;
     float noise_scale;
 }
+
+// Meshes kept on the graphics card: VSStatic does what the interpreter otherwise does for every vertex on the CPU.
+// The constants are StaticMeshConstants from gfx_rendering_api.h.
+// Where the constants are, in float4s:
+//    0 clip x, y, z, w        4 fog z                 5 fog parameters       6 fog colour
+//    7 grayscale              8 texture scale, offset 10 texture clamp       12 combiner inputs
+//   19 inputs that are shade 26 ambient light         27 light directions    35 light colours
+//   43 to world x, y, z      46 shadows, lights      47 moving things
+cbuffer StaticMeshCB : register(b4) {
+    float4 static_mesh[48];
+}
+
+// Shadows of the sun or moon. The constants are ShadowConstants from gfx_rendering_api.h.
+@if(o_sun_shadows)
+cbuffer SunShadowCB : register(b5) {
+    float4 sun_shadows[17];
+}
+Texture2DArray<float> sun_map : register(t6);
+Texture2DArray<float> moving_sun_map : register(t7); // the same for what moves, only in the first three maps
+
+float SunDepth(int2 texel, uint map, bool moving, float closer) {
+    float depth = sun_map.Load(int4(texel, map, 0));
+    [branch] if (moving) {
+        depth = min(depth, moving_sun_map.Load(int4(texel, map, 0)) + closer);
+    }
+    return depth;
+}
+
+// How much of the light arrives, 0 to 1. A further map takes over softly near the edge of the one before.
+// The loops are not unrolled: the compiler would need ten times as long, and the game waits for it.
+float SunVisibility(float3 world, float3 along_x, float3 along_y) { // the latter: how it changes from pixel to pixel
+    float3 to_light = sun_shadows[12].xyz;
+    float3 normal = normalize(cross(along_x, along_y));
+    normal *= dot(normal, to_light) < 0.0 ? -1.0 : 1.0;
+    float visible = 0.0;
+    float left = 1.0;
+    [loop] for (int c = 0; c < 4; c++) {
+        // Looking up a little above the surface keeps it from shading itself.
+        float4 pos = float4(world + (normal * 1.5 + to_light) * sun_shadows[13][c], 1.0);
+        float4 row_x = sun_shadows[c * 3];
+        float4 row_y = sun_shadows[c * 3 + 1];
+        float4 row_z = sun_shadows[c * 3 + 2];
+        float3 at = float3(dot(pos, row_x), dot(pos, row_y), min(dot(pos, row_z), 1.0));
+        float2 edge = min(at.xy, 1.0 - at.xy);
+        float weight = left * saturate((min(edge.x, edge.y) - 0.005) * 12.0);
+        [branch] if (weight > 0.0) {
+            // The size of this pixel in texels decides how to smooth the edge of the shadow.
+            float size = sun_shadows[12].w;
+            float2 step_x = float2(dot(along_x, row_x.xyz), dot(along_x, row_y.xyz)) * size;
+            float2 step_y = float2(dot(along_y, row_x.xyz), dot(along_y, row_y.xyz)) * size;
+            float fine = saturate(sqrt(max(dot(step_x, step_x), dot(step_y, step_y))) * 4.0 - 4.0);
+            float4 part = sun_shadows[14 + min(c, 2)];
+            bool moving = c < 3 && all(at.xy > part.xy) && all(at.xy < part.zw);
+            float closer = -dot(to_light, row_z.xyz) * static_mesh[47].x;
+            float2 texel = at.xy * size;
+            float lit = 0.0;
+            [branch] if (fine < 1.0) {
+                // Texels larger than pixels: 4 by 4 of them with the weights of a cubic B-spline, which hides them.
+                float2 f = frac(texel - 0.5);
+                float2 g = 1.0 - f;
+                float4 wx = float4(g.x * g.x * g.x, 4.0 - 3.0 * f.x * f.x * (1.0 + g.x), 4.0 - 3.0 * g.x * g.x * (1.0 + f.x), f.x * f.x * f.x);
+                float4 wy = float4(g.y * g.y * g.y, 4.0 - 3.0 * f.y * f.y * (1.0 + g.y), 4.0 - 3.0 * g.y * g.y * (1.0 + f.y), f.y * f.y * f.y);
+                float sum = 0.0;
+                [loop] for (int y = 0; y < 4; y++) {
+                    float4 depth;
+                    [unroll] for (int x = 0; x < 4; x++) {
+                        depth[x] = SunDepth(int2(floor(texel - 0.5)) + int2(x - 1, y - 1), c, moving, closer);
+                    }
+                    sum += wy[y] * dot(wx, step(at.z, depth));
+                }
+                lit += (1.0 - fine) * sum / 36.0;
+            }
+            [branch] if (fine > 0.0) {
+                // Pixels larger than texels: 16 spots spread over this pixel and half of each neighbour, or its edge
+                // would be jagged. No two spots share a row or a column. The depth follows the slope of the surface.
+                float2 deeper = float2(dot(along_x, row_z.xyz), dot(along_y, row_z.xyz));
+                float sum = 0.0;
+                [loop] for (int i = 0; i < 16; i++) {
+                    float2 spot = (float2(i, i * 3 % 16) - 7.5) / 8.0;
+                    float2 there = texel + step_x * spot.x + step_y * spot.y;
+                    sum += step(at.z + dot(deeper, spot), SunDepth(int2(floor(there)), c, moving, closer));
+                }
+                lit += fine * sum / 16.0;
+            }
+            visible += weight * lit;
+        }
+        left -= weight;
+    }
+    return visible + left; // beyond the last map everything is lit
+}
+@end
+
+// Torches and other lights near this draw. The constants are PointLightConstants from gfx_rendering_api.h.
+@if(o_point_lights)
+cbuffer PointLightCB : register(b6) {
+    float4 point_lights[69];
+}
+Texture2DArray<float> point_map : register(t8); // six for each light with shadows, see PointShadowMap
+Texture2DArray<float> moving_point_map : register(t9); // the same for what moves
+
+// How much of the light arrives, 0 to 1. from_light is the way from the light to the spot.
+float PointVisibility(uint number, float3 from_light, float3 flat_normal) {
+    // Turned so that x is the direction this side of the cube looks in
+    float3 size = abs(from_light);
+    uint axis = size.x >= size.y && size.x >= size.z ? 0 : (size.y >= size.z ? 1 : 2);
+    float3 spot = axis == 0 ? from_light : (axis == 1 ? from_light.yzx : from_light.zxy);
+    float3 normal = axis == 0 ? flat_normal : (axis == 1 ? flat_normal.yzx : flat_normal.zxy);
+    uint side = axis * 2 + (spot.x < 0.0 ? 1 : 0);
+    uint map = number * 6 + side;
+    bool moving = (uint(point_lights[65 + number].y) >> side & 1) != 0;
+
+    const float SIZE = 1024.0; // POINT_SHADOW_MAP_SIZE
+    const float HALF = SIZE / (SIZE - 8.0); // half the width of a map at distance 1
+    const float NEAR = 8.0; // POINT_SHADOW_NEAR
+    float depth = max(abs(spot.x), 0.01);
+    float2 at = spot.yz / depth;
+    float2 texel = (at / HALF * 0.5 + 0.5) * SIZE;
+
+    // 1 / distance changes evenly over a flat surface, so it is known how far away the surface is at each of the texels
+    // around the spot. That keeps it from shading itself. Things have to be a little closer than that.
+    float above = -dot(flat_normal, from_light);
+    above = max(above, 0.03 * length(from_light));
+    float2 slope = -NEAR * normal.yz / above * (2.0 * HALF / SIZE);
+    if (static_mesh[47].x > 0.0) {
+        slope = 0.0; // The body of a character is round, and what is near doesn't shade it anyway, see movingShadows.
+    }
+    float expected = NEAR / depth;
+
+    // 4 by 4 texels with the weights of a cubic B-spline, which hides them and makes the edge soft
+    float2 f = frac(texel - 0.5);
+    float2 g = 1.0 - f;
+    int2 corner = int2(floor(texel - 0.5)) - 1;
+    float4 wx = float4(g.x * g.x * g.x, 4.0 - 3.0 * f.x * f.x * (1.0 + g.x), 4.0 - 3.0 * g.x * g.x * (1.0 + f.x), f.x * f.x * f.x);
+    float4 wy = float4(g.y * g.y * g.y, 4.0 - 3.0 * f.y * f.y * (1.0 + g.y), 4.0 - 3.0 * g.y * g.y * (1.0 + f.y), f.y * f.y * f.y);
+    float sum = 0.0;
+    [loop] for (int y = 0; y < 4; y++) {
+        float4 nearest;
+        [unroll] for (int x = 0; x < 4; x++) {
+            nearest[x] = point_map.Load(int4(corner + int2(x, y), map, 0));
+            [branch] if (moving) {
+                float moves = moving_point_map.Load(int4(corner + int2(x, y), map, 0));
+                nearest[x] = max(nearest[x], moves * NEAR / (NEAR + static_mesh[47].x * moves)); // see movingShadows
+            }
+        }
+        float4 surface = expected + slope.x * (float4(-1.0, 0.0, 1.0, 2.0) - f.x) + slope.y * (float(y - 1) - f.y);
+        sum += wy[y] * dot(wx, step(nearest, max(surface, expected * 0.5) * 1.01));
+    }
+    return sum / 36.0;
+}
+
+// The brightness of a surface with these lights, if it has the brightness shade without them: 1 shows a texture as it is,
+// 2 is about the most. What is painted black stays black: it hides the end of a passage. without_shadows is the same for a spot
+// where nothing stands in the way of these lights.
+float3 WithPointLights(float3 world, float3 normal, float3 along_x, float3 along_y, float3 shade,
+                       out float3 without_shadows) {
+    // Both sides of a surface can be seen. The light has to be on the camera's side.
+    float3 to_eye = point_lights[64].xyz - world;
+    float3 flat_normal = cross(along_x, along_y);
+    flat_normal *= dot(flat_normal, to_eye) < 0.0 ? -1.0 : 1.0;
+    normal = dot(normal, normal) < 0.01 ? normalize(flat_normal) : normalize(normal);
+    normal *= dot(normal, flat_normal) < 0.0 ? -1.0 : 1.0;
+    flat_normal = normalize(flat_normal);
+
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float3 shadowed = float3(0.0, 0.0, 0.0);
+    uint which = uint(static_mesh[46].z) | uint(static_mesh[46].w) << 16;
+    [loop] for (uint i = 0; which != 0; i++) {
+        [branch] if ((which & 1) != 0) {
+            float3 to_light = point_lights[i].xyz - world;
+            float d2 = dot(to_light, to_light);
+            float x2 = d2 / (point_lights[i].w * point_lights[i].w);
+            [branch] if (x2 < 1.0) {
+                float edge = 1.0 - x2 * x2;
+                // A flame is no point, and its light comes back from all the surfaces around: so it also reaches what
+                // it only grazes, such as the floor, and a little of it gets everywhere.
+                float towards = dot(normal, to_light) / sqrt(max(d2, 1.0) + static_mesh[47].y * static_mesh[47].y);
+                float direct = 0.9 * saturate((towards + 0.5) / 1.5);
+                float3 light = point_lights[32 + i].rgb * (edge * edge / (1.0 + 7.0 * x2));
+                [branch] if (point_lights[32 + i].w > 0.0) {
+                    uint number = uint(point_lights[32 + i].w) - 1;
+                    float soft = static_mesh[47].x > 0.0 ? 0.3 : 0.05; // characters are round
+                    float visible = smoothstep(-soft, soft, towards);
+                    [branch] if (visible > 0.0) {
+                        visible *= PointVisibility(number, -to_light, flat_normal);
+                    }
+                    // Some light comes back from the walls into the shadow.
+                    shadowed += light * (direct * 0.8 * point_lights[65 + number].x * (1.0 - visible));
+                }
+                sum += light * (0.1 + direct);
+            }
+        }
+        which >>= 1;
+    }
+    float painted = smoothstep(0.0, 0.04, max(shade.r, max(shade.g, shade.b)));
+    // The same for all three colours, or white light on blue snow would come out yellow where the moon doesn't shine
+    float room = max(2.0 - static_mesh[47].z - dot(shade, 1.0 / 3.0), 0.0);
+    without_shadows = shade + room * (1.0 - exp(-0.5 * painted * sum));
+    return shade + room * (1.0 - exp(-0.5 * painted * (sum - shadowed)));
+}
+@end
 
 float random(in float3 value) {
     float random = dot(value, float3(12.9898, 78.233, 37.719));
@@ -134,6 +344,15 @@ PSInput VSMain(
         , float3 input@{i + 1} : INPUT@{i}
     @end
 @end
+@if(o_sun_shadows || o_point_lights)
+    , float3 world : WORLDPOS
+    , float3 sun : SUNLIGHT
+@end
+@if(o_point_lights)
+    , float3 shade : SHADE
+    , float3 lamps : LAMPS // what the game's own point lights add to it
+    , float3 facing : FACING
+@end
 ) {
     PSInput result;
     result.position = position;
@@ -166,19 +385,22 @@ PSInput VSMain(
         @else
             result.input@{i + 1} = float4(input@{i + 1}, 1.0);
         @end
+        @if(o_point_lights)
+            result.input@{i + 1}.rgb -= static_mesh[@{19 + i}].rgb * lamps;
+        @end
+    @end
+    @if(o_sun_shadows || o_point_lights)
+        result.world = world;
+    @end
+    @if(o_sun_shadows)
+        result.sun = sun;
+    @end
+    @if(o_point_lights)
+        result.shade = shade;
+        result.facing = facing;
     @end
 
     return result;
-}
-
-// Meshes kept on the graphics card: does what the interpreter otherwise does for every vertex on the CPU.
-// The constants are StaticMeshConstants from gfx_rendering_api.h.
-// Where the constants are, in float4s:
-//    0 clip x, y, z, w        4 fog z                 5 fog parameters       6 fog colour
-//    7 grayscale              8 texture scale, offset 10 texture clamp       12 combiner inputs
-//   19 inputs that are shade 26 ambient light         27 light directions    35 light colours
-cbuffer StaticMeshCB : register(b4) {
-    float4 static_mesh[43];
 }
 
 struct StaticVSOutput {
@@ -186,7 +408,7 @@ struct StaticVSOutput {
     float far_clip : SV_ClipDistance0;
 };
 
-StaticVSOutput VSStatic(float3 aPos : POSITION, float2 aUv : TEXCOORD0, float4 aColor : COLOR0) {
+StaticVSOutput VSStatic(float3 aPos : POSITION, float2 aUv : TEXCOORD0, float4 aColor : COLOR0, float4 aNormal : NORMAL) {
     StaticVSOutput result;
     float4 pos = float4(aPos, 1.0);
     float4 clip = float4(dot(pos, static_mesh[0]), dot(pos, static_mesh[1]), dot(pos, static_mesh[2]),
@@ -195,17 +417,39 @@ StaticVSOutput VSStatic(float3 aPos : POSITION, float2 aUv : TEXCOORD0, float4 a
     // Depth is clamped rather than clipped, so what lies behind the far plane is left out here.
     result.far_clip = clip.w - clip.z;
 
+    @if(o_sun_shadows || o_point_lights)
+        result.v.world = float3(dot(pos, static_mesh[43]), dot(pos, static_mesh[44]), dot(pos, static_mesh[45]));
+    @end
+    @if(o_sun_shadows) result.v.sun = float3(0.0, 0.0, 0.0);
+
     float4 shade = aColor;
+    float3 surface = aNormal.xyz;
     if (static_mesh[26].w > 0.5) {
         // The colour bytes are a normal, as signed bytes. Every light is rounded down like GfxSpVertex does.
         float3 normal = floor(aColor.rgb * 255.0 + 0.5);
         normal -= 256.0 * step(128.0, normal);
+        surface = normal / 127.0;
         shade.rgb = static_mesh[26].rgb;
         for (int l = 0; l < int(static_mesh[26].w) - 1; l++) {
             shade.rgb = floor(shade.rgb + max(dot(normal, static_mesh[27 + l].xyz), 0.0) * static_mesh[35 + l].rgb);
         }
+        @if(o_sun_shadows)
+            int s = int(static_mesh[46].x);
+            float3 without = shade.rgb - max(dot(normal, static_mesh[27 + s].xyz), 0.0) * static_mesh[35 + s].rgb;
+            result.v.sun = (min(shade.rgb, 255.0) - clamp(without, 0.0, 255.0)) / 255.0 * static_mesh[46].y;
+        @end
         shade.rgb = min(shade.rgb, 255.0) / 255.0;
+    } else {
+        // Brightens dark colours, but not black, see BrightenDarkColor
+        float largest = max(shade.r, max(shade.g, shade.b));
+        shade.rgb += static_mesh[26].rgb * (1.0 - shade.rgb) * (0.5 + 0.5 * shade.rgb / max(largest, 0.001)) *
+                     smoothstep(0.0, 0.04, largest);
     }
+    @if(o_point_lights)
+        result.v.shade = shade.rgb;
+        result.v.facing = float3(dot(surface, static_mesh[43].xyz), dot(surface, static_mesh[44].xyz),
+                                 dot(surface, static_mesh[45].xyz));
+    @end
     if (static_mesh[5].z > 0.5) {
         float w = abs(clip.w) < 0.001 ? 0.001 : clip.w;
         float winv = w < 0.0 ? 32767.0 : 1.0 / w;
@@ -255,6 +499,28 @@ struct PSOutput {
 };
 
 PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+    @if(o_sun_shadows || o_point_lights)
+        float3 along_x = ddx(input.world);
+        float3 along_y = ddy(input.world);
+        float3 change = float3(0.0, 0.0, 0.0); // of the vertex colour
+        @if(o_sun_shadows)
+            [branch] if (max(input.sun.r, max(input.sun.g, input.sun.b)) > 0.002) { // else it faces away from the light
+                change -= input.sun * (1.0 - SunVisibility(input.world, along_x, along_y));
+            }
+        @end
+        @if(o_point_lights)
+            float3 without_shadows;
+            float3 bright = WithPointLights(input.world, input.facing, along_x, along_y, saturate(input.shade),
+                                            without_shadows);
+            bright = max(bright + change, 0.0); // the shadow of the sun takes away as much as without these lights
+            without_shadows /= max(bright, 0.001);
+            change = min(bright, 1.0) - input.shade;
+            bright = max(bright, 1.0); // The combiner can't take more than 1, so this part comes after it.
+        @end
+        @for(i in 0..o_inputs)
+            input.input@{i + 1}.rgb += static_mesh[@{19 + i}].rgb * change;
+        @end
+    @end
     @for(i in 0..2)
         @if(o_textures[i])
             float2 tc@{i} = input.uv@{i};
@@ -365,6 +631,17 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     texel = WRAP(texel, -0.51, 1.51);
     texel = clamp(texel, 0.0, 1.0);
     // TODO discard if alpha is 0?
+
+    @if(o_point_lights)
+        float3 lit = texel.rgb;
+        @for(i in 0..o_inputs)
+            texel.rgb *= lerp(float3(1.0, 1.0, 1.0), bright, static_mesh[@{19 + i}].rgb);
+            lit *= lerp(float3(1.0, 1.0, 1.0), bright * without_shadows, static_mesh[@{19 + i}].rgb);
+        @end
+        // The brightest spots keep their hue. A spot in the shadow gets just as much darker as it would be outside, or
+        // the shadow would be the brighter one of the two.
+        texel.rgb /= max(1.0, max(lit.r, max(lit.g, lit.b)));
+    @end
     @if(o_fog)
         @if(o_alpha)
             texel = float4(lerp(texel.rgb, input.fog.rgb, input.fog.a), texel.a);

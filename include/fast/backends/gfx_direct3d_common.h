@@ -4,8 +4,17 @@
 
 #ifdef __cplusplus
 #include "../interpreter.h"
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 #include "gfx_rendering_api.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
@@ -54,20 +63,52 @@ struct FramebufferDX11 {
     uint32_t msaa_level;
 };
 
+// Shaders for a combiner beside those for DrawTriangles. Most are compiled in the background, because that takes much
+// longer than a frame. Until then the combiner is drawn without what they add.
+struct ExtraShadersD3D11 {
+    enum State { Waiting, Compiling, Ready, Failed };
+    std::atomic<State> state = Waiting;
+    bool urgent = false;
+    std::string source;
+    Microsoft::WRL::ComPtr<ID3DBlob> vertex_code; // for the input layout
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel; // none for plain static meshes: they use that of DrawTriangles
+};
+
+// Threads for work that no frame should wait for
+class BackgroundWorkers {
+  public:
+    ~BackgroundWorkers(); // drops what hasn't been started
+    void Add(std::function<void()> work, bool urgent);
+
+  private:
+    void Run();
+
+    std::vector<std::thread> mThreads;
+    std::mutex mMutex;
+    std::condition_variable mAdded;
+    std::deque<std::function<void()>> mUrgent, mOther;
+    bool mStop = false;
+};
+
 struct ShaderProgramD3D11 {
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> input_layout;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_state;
-    // For meshes kept on the graphics card, made when first needed. The pixel shader is the same.
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> static_vertex_shader;
+    // Made when first needed. Static meshes, which are kept on the graphics card: [0] plain, +SUN with shadows of the
+    // sun, +POINTS with point lights. +TRIANGLES is for DrawShadowedTriangles.
+    enum { SUN = 1, POINTS = 2, TRIANGLES = 4, NUM_EXTRA_SHADERS = 8 };
+    std::shared_ptr<ExtraShadersD3D11> extra_shaders[NUM_EXTRA_SHADERS];
     Microsoft::WRL::ComPtr<ID3D11InputLayout> static_input_layout;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> triangle_input_layouts[4]; // by SUN and POINTS
 
     uint64_t shader_id0;
     uint64_t shader_id1;
     uint8_t numInputs;
     uint8_t numFloats;
     bool usedTextures[SHADER_MAX_TEXTURES];
+    std::vector<D3D11_INPUT_ELEMENT_DESC> inputs;
 };
 
 // The buffers of one static mesh.
@@ -75,6 +116,19 @@ struct StaticMeshD3D11 {
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertex_buffer;
     Microsoft::WRL::ComPtr<ID3D11Buffer> index_buffer;
     UINT num_indices;
+    // Bounds of every CHUNK_INDICES indices, so that a shadow map only has to draw what lies in it
+    static constexpr UINT CHUNK_INDICES = 3 * 64;
+    struct Chunk {
+        float center[3], half[3];
+    };
+    std::vector<Chunk> chunks;
+};
+
+// What a shadow map holds at the moment
+struct DrawnShadowMap {
+    float to_clip[4][4];
+    float reach;
+    std::vector<ShadowCaster> casters;
 };
 
 class GfxWindowBackendDXGI;
@@ -109,6 +163,17 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
                               size_t numIndices) override;
     void DeleteStaticMesh(uint32_t id) override;
     void DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) override;
+    void PrepareStaticMeshShaders(bool sun) override;
+    bool SupportsSunShadows() override;
+    bool SupportsPointLights() override;
+    void SetPointLights(const PointLightConstants& constants) override;
+    void GetGpuTimes(float& frame, float& shadow_maps) override;
+    void DrawShadowMaps(const ShadowConstants& constants,
+                        const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
+                        const MovingShadowCasters& moving) override;
+    void DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris,
+                               const ShadowedTriangles& triangles) override;
+    void DrawPointShadowMaps(const std::vector<PointShadowMap>& maps, const MovingShadowCasters& moving) override;
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
@@ -147,8 +212,14 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     // blending.
     void ApplyDrawState();
     void ApplyBlendState();
-    // Compiles VSStatic for the material of prg, the first time a static mesh uses it.
-    void CreateStaticVertexShader(ShaderProgramD3D11* prg);
+    enum class When { Now, Soon, Later };
+    const ExtraShadersD3D11* GetExtraShaders(ShaderProgramD3D11* prg, int kind, When when);
+    void CompileExtraShaders(ExtraShadersD3D11& shaders, int kind);
+    const ExtraShadersD3D11* GetStaticShaders(ShaderProgramD3D11* prg, int kind);
+    const ExtraShadersD3D11* GetTriangleShaders(ShaderProgramD3D11* prg, bool sun, bool points,
+                                                ID3D11InputLayout** input_layout);
+    Microsoft::WRL::ComPtr<ID3DBlob> CompileShader(const std::string& source, const char* entry, const char* target);
+    void CreateShadowResources();
 
     HMODULE mDX11Module;
 
@@ -165,6 +236,68 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerDrawCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerPrimDepthCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mStaticMeshCb;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> mPointLightCb;         // made when first needed
+    Microsoft::WRL::ComPtr<ID3D11Buffer> mShadowedVertexBuffer; // the second one of DrawShadowedTriangles, as well
+
+    // Shadows of the sun or moon, made when first needed
+    struct {
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> targets[SHADOW_CASCADES];
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> maps;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> moving_targets[MOVING_SHADOW_CASCADES];
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> moving_maps;
+        DrawnShadowMap drawn[SHADOW_CASCADES];
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depth;
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> cutout_shader;
+        Microsoft::WRL::ComPtr<ID3D11InputLayout> mesh_layout;
+        Microsoft::WRL::ComPtr<ID3D11InputLayout> triangle_layout;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> receiver_cb; // ShadowConstants
+        Microsoft::WRL::ComPtr<ID3D11Buffer> caster_cb;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> triangles;
+        UINT triangles_size = 0;
+        D3D11_VIEWPORT old_viewport;
+        D3D11_RECT old_scissor;
+    } mShadows;
+    // Shadows of point lights, made when first needed. They share the shaders and buffers above.
+    struct {
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> targets[POINT_SHADOW_MAPS];
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> maps;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> moving_targets[POINT_SHADOW_MAPS];
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> moving_maps;
+        DrawnShadowMap drawn[POINT_SHADOW_MAPS];
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depth;
+    } mPointShadows;
+    void CreateShadowMaps(DXGI_FORMAT texture_format, DXGI_FORMAT depth_format, DXGI_FORMAT view_format, UINT size,
+                          UINT count, Microsoft::WRL::ComPtr<ID3D11DepthStencilView>* targets,
+                          Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& maps);
+    void UploadBuffer(ID3D11Buffer* buffer, const void* data, size_t size);
+    void StartShadowMaps(UINT size, ID3D11RasterizerState* rasterizer, ID3D11DepthStencilState* depth);
+    bool SetCasterTexture(int64_t number);
+    void DrawChunksInMap(const StaticMeshD3D11& mesh, const float (&world)[3][4], const float (&to_clip)[4][4],
+                         float reach);
+    void DrawStaticShadows(DrawnShadowMap& drawn, ID3D11DepthStencilView* target, float farthest, float reach,
+                           const float (&to_clip)[4][4], const std::vector<const ShadowCaster*>& casters);
+    void UploadMovingShadows(const MovingShadowCasters& moving);
+    void DrawMovingShadows(ID3D11DepthStencilView* target, float farthest, const float (&to_clip)[4][4],
+                           const MovingShadowCasters& moving, size_t first, size_t count);
+    void EndShadowMaps();
+
+    // Measures how long the graphics card needs. The answers arrive some frames later.
+    struct {
+        struct {
+            Microsoft::WRL::ComPtr<ID3D11Query> clock, start, end, shadows_start, shadows_end;
+            bool pending = false, shadows = false;
+        } frames[4];
+        int current = 0;
+        bool running = false;
+        float frame_ms = 0.0f, shadows_ms = 0.0f; // smoothed
+    } mGpuTimer;
+    void StartGpuTimer();
+    void StopGpuTimer();
+    void StartShadowTimer();
+    void StopShadowTimer();
     Microsoft::WRL::ComPtr<ID3D11Buffer> mCoordBuffer;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mCoordBufferSrv;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mDepthValueOutputBuffer;
@@ -216,10 +349,13 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
     uint32_t mReadbackStagingW = 0;
     uint32_t mReadbackStagingH = 0;
+
+    BackgroundWorkers mShaderWorkers; // the last member, so that they stop before anything they use is gone
 };
 
 std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
-                                             bool include_root_signature, bool three_point_filtering, bool use_srgb);
+                                             bool include_root_signature, bool three_point_filtering, bool use_srgb,
+                                             bool sun_shadows = false, bool point_lights = false);
 } // namespace Fast
 #endif
 #endif

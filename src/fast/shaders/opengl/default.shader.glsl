@@ -12,7 +12,7 @@
     in vec3 aPos;
     in vec2 aUv;
     in vec4 aColor;
-    uniform vec4 uStatic[43];
+    uniform vec4 uStatic[47];
     invariant gl_Position;
 
     @for(i in 0..2)
@@ -48,6 +48,11 @@
                 shade.rgb = floor(shade.rgb + max(dot(normal, uStatic[27 + l].xyz), 0.0) * uStatic[35 + l].rgb);
             }
             shade.rgb = min(shade.rgb, 255.0) / 255.0;
+        } else {
+            // Brightens dark colours, but not black, see BrightenDarkColor
+            float largest = max(shade.r, max(shade.g, shade.b));
+            shade.rgb += uStatic[26].rgb * (1.0 - shade.rgb) * (0.5 + 0.5 * shade.rgb / max(largest, 0.001)) *
+                         smoothstep(0.0, 0.04, largest);
         }
         if (uStatic[5].z > 0.5) {
             float w = abs(gl_Position.w) < 0.001 ? 0.001 : gl_Position.w;

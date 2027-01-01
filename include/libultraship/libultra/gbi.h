@@ -382,6 +382,8 @@
 // Display lists and vertices drawn under this flag never change while their resource is loaded, so the
 // renderer may keep them on the graphics card.
 #define G_EX_STATIC_GEOMETRY 0x00000004
+// With G_EX_STATIC_GEOMETRY: the brightest directional light from above casts shadows on the lit shapes.
+#define G_EX_SUN_SHADOWS 0x00000008
 
 /* Need these defined for Sprite Microcode */
 #ifdef _LANGUAGE_ASSEMBLY

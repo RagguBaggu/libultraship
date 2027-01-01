@@ -2,8 +2,11 @@
 
 #include <stdint.h>
 
+#include <chrono>
+
 #include <unordered_map>
 #include <set>
+#include <vector>
 #include "imconfig.h"
 
 namespace Fast {
@@ -22,6 +25,7 @@ struct StaticMeshVertex {
     float pos[3];
     float uv[2]; // N64 texture coordinates, after the RSP texture scale
     uint8_t color[4]; // red, green, blue and alpha, or with G_LIGHTING a normal in the first three as signed bytes
+    int8_t normal[4]; // of the shape itself, for light on rooms whose vertices carry colours
 };
 
 constexpr int MAX_STATIC_MESH_LIGHTS = 8;
@@ -38,11 +42,97 @@ struct StaticMeshConstants {
     float texClamp[2][4];   // per texture: s, t
     float input[7][4];      // combiner inputs that are the same for the whole draw
     float inputShade[7][4]; // 1 where the input is the vertex colour instead
-    float ambient[4];       // 0 to 255; 1 + number of lights, or 0 if the vertices carry colours instead of normals
+    // 0 to 255; 1 + number of lights. Or 0 if the vertices carry colours instead of normals: then the first three say
+    // how much brighter dark colours get, 0 to 1.
+    float ambient[4];
     float lightDir[MAX_STATIC_MESH_LIGHTS][4];   // in model space, scaled for normals from -128 to 127
     float lightColor[MAX_STATIC_MESH_LIGHTS][4]; // 0 to 255
+    float world[3][4];                           // world x, y and z, each as dot(float4(pos, 1), world[i])
+    // Number of the light that casts shadows; how dark they are, 0 = no shadows on this draw; which of the point lights
+    // reach this draw, as the bits of two whole numbers for lights 0 to 15 and 16 to 31
+    float sunShadows[4];
+    // How much closer to the light moving things have to be to cast a shadow here, in world units; from which distance
+    // on a point light has a clear direction; how much darker than rooms the brightest spots stay in its light
+    float movingShadows[4];
 };
-static_assert(sizeof(StaticMeshConstants) == 43 * 4 * sizeof(float));
+static_assert(sizeof(StaticMeshConstants) == 48 * 4 * sizeof(float));
+
+// ---- Shadows of the sun or moon ----
+// The scene is drawn from the light's side into a few depth pictures: the first covers what is near the camera in
+// detail, each further one covers more with less detail.
+constexpr int SHADOW_CASCADES = 4;
+constexpr int SHADOW_MAP_SIZE = 4096;
+// What moves has maps of its own, for the first cascades only: small things far away have no visible shadow. So the
+// other maps only have to be drawn again when the light or their place in the world changes.
+constexpr int MOVING_SHADOW_CASCADES = 3;
+
+// The shaders read this as an array of float4, see sun_shadows in shaders/directx/default.shader.hlsl.
+struct ShadowConstants {
+    float toMap[SHADOW_CASCADES][3][4];      // map x, y (0 to 1) and depth, each as dot(float4(world, 1), toMap[c][i])
+    float toLight[4];                        // unit vector; w = SHADOW_MAP_SIZE
+    float texel[4];                          // world size of one texel per cascade
+    float moving[MOVING_SHADOW_CASCADES][4]; // part of the map with shadows of moving things: left, top, right, bottom
+};
+static_assert(sizeof(ShadowConstants) == 17 * 4 * sizeof(float));
+
+// A static mesh that casts a shadow.
+struct ShadowCaster {
+    uint32_t mesh;
+    int64_t texture; // where this texture is see-through no shadow is cast; -1 = solid
+    float world[3][4];
+    float uv[4];        // as in StaticMeshConstants
+    float texClamp[4];  // largest s and t, only used if z and w are 1
+    float lo[3], hi[3]; // bounds in the world
+    bool sun;           // the sun and the moon shine on it, so it also casts a shadow in their light
+};
+
+// The triangles of everything that moves.
+struct MovingShadowCasters {
+    // Triangles that lie next to each other and look alike
+    struct Part {
+        size_t first, count; // corners
+        int64_t texture;     // as in ShadowCaster
+        float texClamp[4];
+    };
+    static constexpr size_t FLOATS = 5; // for each corner: its place in the world, s and t
+    std::vector<float> corners;
+    std::vector<Part> parts;
+
+    size_t NumCorners() const {
+        return corners.size() / FLOATS;
+    }
+};
+
+// ---- Torches and other lights that shine on static meshes ----
+constexpr int MAX_POINT_LIGHTS = 32;
+// So many of them cast shadows. Each has a depth picture of what stands around it for every side of a cube.
+constexpr int MAX_SHADOW_LIGHTS = 4;
+constexpr int POINT_SHADOW_MAP_SIZE = 1024;
+constexpr int POINT_SHADOW_MAPS = MAX_SHADOW_LIGHTS * 6;
+// Texels around the side itself, so that nothing has to look around a corner
+constexpr float POINT_SHADOW_BORDER = 4.0f;
+// What is closer to the light than this casts no shadow. The depth is this / distance.
+constexpr float POINT_SHADOW_NEAR = 8.0f;
+
+// The shaders read this as an array of float4, see point_lights in shaders/directx/default.shader.hlsl.
+struct PointLightConstants {
+    float position[MAX_POINT_LIGHTS][4]; // in the world; w = how far the light reaches
+    float color[MAX_POINT_LIGHTS][4];    // about 1 for a torch; w = 1 + number in shadows, 0 = casts none
+    float eye[4];                        // where the camera is
+    // How much of the shadows shows, 0 to 1; which sides of the cube have moving things, as bits
+    float shadows[MAX_SHADOW_LIGHTS][4];
+};
+static_assert(sizeof(PointLightConstants) == 69 * 4 * sizeof(float));
+
+// One side of the cube around a light. Side 0 looks along x, 1 against it, 2 and 3 are the same for y, 4 and 5 for z.
+struct PointShadowMap {
+    int map; // number of the light in PointLightConstants::shadows * 6 + side
+    // Clip x, y, z and w, each as dot(float4(world, 1), toClip[i]). The largest depth is the nearest.
+    float toClip[4][4];
+    float reach; // of the light
+    std::vector<const ShadowCaster*> casters;
+    size_t firstMoving, numMoving; // part of the moving corners
+};
 
 // Which side is left out. The interpreter otherwise does this itself for each triangle.
 enum class StaticMeshCull { None, Front, Back };
@@ -58,6 +148,45 @@ struct hash_pair_ff {
         // If hash1 == hash2, their XOR is zero.
         return (hash1 != hash2) ? hash1 ^ hash2 : hash1;
     }
+};
+
+// What DrawShadowedTriangles has to know beside the values for DrawTriangles
+struct ShadowedTriangles {
+    // For each corner: its place in the world, and what its shade loses in the shadow of the sun (r, g, b)
+    static constexpr size_t SUN_FLOATS = 6;
+    // The same, then: the shade without point lights, what the game's point lights add to it, and the normal in the
+    // world. That light is replaced by the light that rooms get.
+    static constexpr size_t LIT_FLOATS = 15;
+    const float* values;
+    size_t floats;       // for each corner, one of the two
+    uint8_t shadeInputs; // which inputs of the shader are the shade, as bits
+    bool sun;            // the sun or moon shines on some of them
+    uint32_t lights;     // which of the point lights reach them, as bits
+};
+
+// Work that is done when something is seen for the first time. The picture has to wait for it, so the log can tell
+// afterwards why one was late. Only for the thread that draws.
+struct FirstTimeWork {
+    float ms = 0.0f;
+    int count = 0;
+};
+struct FirstTimeWorks {
+    FirstTimeWork shaders, textures, files, meshes;
+};
+inline FirstTimeWorks gFirstTimeWorks;
+
+class FirstTimeWorkTimer {
+  public:
+    explicit FirstTimeWorkTimer(FirstTimeWork& work) : mWork(work) {
+    }
+    ~FirstTimeWorkTimer() {
+        mWork.ms += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - mStart).count();
+        mWork.count++;
+    }
+
+  private:
+    FirstTimeWork& mWork;
+    const std::chrono::steady_clock::time_point mStart = std::chrono::steady_clock::now();
 };
 
 class GfxRenderingAPI {
@@ -97,6 +226,37 @@ class GfxRenderingAPI {
     }
     // Draws with the loaded shader program, the selected textures and the current depth and blend state.
     virtual void DrawStaticMesh(uint32_t id, const StaticMeshConstants& constants, StaticMeshCull cull) {
+    }
+    // Says that a mesh with the loaded shader program will probably be drawn soon, though not in this frame.
+    virtual void PrepareStaticMeshShaders(bool sun) {
+    }
+    virtual bool SupportsSunShadows() {
+        return false;
+    }
+    virtual bool SupportsPointLights() {
+        return false;
+    }
+    // For the following DrawStaticMesh calls.
+    virtual void SetPointLights(const PointLightConstants& constants) {
+    }
+    // Draws the shadow maps for the following DrawStaticMesh calls. perCascade has the casters to draw into each.
+    // The drawing state is the same afterwards.
+    virtual void DrawShadowMaps(const ShadowConstants& constants,
+                                const std::vector<const ShadowCaster*> (&perCascade)[SHADOW_CASCADES],
+                                const MovingShadowCasters& moving) {
+    }
+    // DrawTriangles for shapes that the shadows of the sun or moon fall on, or that point lights shine on, after
+    // DrawShadowMaps and SetPointLights
+    virtual void DrawShadowedTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris,
+                                       const ShadowedTriangles& triangles) {
+        DrawTriangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
+    }
+    // Shadow maps for the point lights
+    virtual void DrawPointShadowMaps(const std::vector<PointShadowMap>& maps, const MovingShadowCasters& moving) {
+    }
+    // What the graphics card needs for a frame and, as part of that, for the shadow maps, in milliseconds. 0 = unknown
+    virtual void GetGpuTimes(float& frame, float& shadow_maps) {
+        frame = shadow_maps = 0.0f;
     }
     virtual void Init() = 0;
     virtual void OnResize() = 0;
