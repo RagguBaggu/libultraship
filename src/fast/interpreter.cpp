@@ -2935,6 +2935,7 @@ void Interpreter::GfxDpSetTileSize(uint8_t tile, uint16_t uls, uint16_t ult, uin
     mRdp->texture_tile[tile].lrs = lrs;
     mRdp->texture_tile[tile].lrt = lrt;
     mRdp->texture_tile[tile].moves = false;
+    mRdp->texture_tile[tile].steps = mRdp->texture_tile[tile].stept = 0.0f;
     mRdp->textures_changed[0] = true;
     mRdp->textures_changed[1] = true;
 }
@@ -5298,8 +5299,14 @@ static void AddRepeat(const float (&at)[3][3], const float (&uv)[3][2], double s
     sum[1] += std::sqrt(t) / area * size;
 }
 
+constexpr double WATER_TICKS_PER_SECOND = 20.0;
+constexpr float WATER_SAME_SPEED = 0.0002f; // More than what is lost by rounding, less than the slowest scrolling.
+constexpr size_t WATER_MOVEMENTS = 32;
+
 // How the textures of the current state have moved, if they are known as those of water, see WaterTextures. The state
-// only says where they are now, but they never move by half a repeat from one picture to the next.
+// only says where they are now, up to whole repeats. How fast they move is known, too, so the rest follows from where
+// they were. Waters with the same textures and different speeds, such as Lake Hylia and the stream that feeds it, meet
+// every few seconds, so only the speed can tell them apart.
 WaterTextures Interpreter::FollowWaterTextures() {
     if (mTriState.water != WaterKind::Moving || !mMirror.scene || mFbActive) {
         return {};
@@ -5308,43 +5315,66 @@ WaterTextures Interpreter::FollowWaterTextures() {
     if (known == mWaterMaterials.end()) {
         return {};
     }
-    float now[2][2]{};
+    float now[2][2]{}, speed[2][2]{};
     for (int t = 0; t < 2; t++) {
         if (mTriState.usedTextures[t]) {
             float uv[4], clamp[4];
             FillTextureCoordinates(t, uv, clamp);
             now[t][0] = uv[2];
             now[t][1] = uv[3];
+            const auto& tile = mRdp->texture_tile[mTriState.effective_tile[t]];
+            speed[t][0] = -tile.steps / 4.0f / mTriState.tex_width[t];
+            speed[t][1] = -tile.stept / 4.0f / mTriState.tex_height[t];
         }
     }
+    const double tick = sWater.look.seconds * WATER_TICKS_PER_SECOND;
+    // How far it went since then. While the game is paused, some textures move on and the time doesn't.
+    const auto way = [&](const WaterMaterial::Movement& movement, int i) {
+        return now[i / 2][i % 2] - movement.now[i / 2][i % 2];
+    };
+    const auto expected = [&](const WaterMaterial::Movement& movement, int i) {
+        return (float)(speed[i / 2][i % 2] * (tick - movement.tick));
+    };
     auto& movements = known->second.movements;
     WaterMaterial::Movement* nearest = nullptr;
     float least = FLT_MAX;
     for (auto& movement : movements) {
-        float distance = 0.0f;
+        bool same = true;
         for (int i = 0; i < 4; i++) {
-            const float moved = now[i / 2][i % 2] - movement.now[i / 2][i % 2];
-            distance += std::fabs(moved - std::round(moved));
+            same &= std::fabs(speed[i / 2][i % 2] - movement.speed[i / 2][i % 2]) < WATER_SAME_SPEED;
+        }
+        if (!same) {
+            continue;
         }
         if (movement.picture == mWaterPicture) {
             if (memcmp(now, movement.now, sizeof(now)) == 0) {
                 return movement.textures; // the next part of the same water
             }
-        } else if (distance < least) {
+            continue;
+        }
+        float distance = 0.0f;
+        for (int i = 0; i < 4; i++) {
+            const float off = way(movement, i) - expected(movement, i);
+            distance += std::fabs(off - std::round(off));
+        }
+        if (distance < least) {
             nearest = &movement;
             least = distance;
         }
     }
     if (nearest == nullptr) {
+        if (movements.size() >= WATER_MOVEMENTS) { // Something changes its speed all the time.
+            std::erase_if(movements, [&](const auto& movement) { return movement.picture != mWaterPicture; });
+        }
         nearest = &movements.emplace_back();
-        nearest->textures.on = sWater.look.varied != 0;
+        memcpy(nearest->speed, speed, sizeof(speed));
     } else {
         for (int i = 0; i < 4; i++) {
-            nearest->textures.moved[i / 2][i % 2] -=
-                (int32_t)std::lround(now[i / 2][i % 2] - nearest->now[i / 2][i % 2]);
+            nearest->textures.moved[i / 2][i % 2] -= (int32_t)std::lround(way(*nearest, i) - expected(*nearest, i));
         }
     }
     memcpy(nearest->now, now, sizeof(now));
+    nearest->tick = tick;
     nearest->picture = mWaterPicture;
     nearest->textures.on = sWater.look.varied != 0;
     return nearest->textures;
@@ -6579,6 +6609,8 @@ bool gfx_set_tile_size_lerp_handler_rdp(F3DGfx** cmd0) {
     gfx->mRdp->texture_tile[tile].ult = coords[1] + t * (coords[5] - coords[1]);
     gfx->mRdp->texture_tile[tile].lrs = coords[2] + t * (coords[6] - coords[2]);
     gfx->mRdp->texture_tile[tile].lrt = coords[3] + t * (coords[7] - coords[3]);
+    gfx->mRdp->texture_tile[tile].steps = coords[4] - coords[0];
+    gfx->mRdp->texture_tile[tile].stept = coords[5] - coords[1];
     gfx->mRdp->texture_tile[tile].moves = coords[0] != coords[4] || coords[1] != coords[5];
     gfx->mRdp->textures_changed[0] = true;
     gfx->mRdp->textures_changed[1] = true;

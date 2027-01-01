@@ -312,6 +312,7 @@ struct RDP {
         uint8_t palette;
         uint8_t tmem_index; // 0 or 1 for offset 0 kB or offset 2 kB, respectively
         bool moves;         // the game moves the texture over the shape, see gfx_set_tile_size_lerp_handler_rdp
+        float steps, stept; // and so far in one game tick, as in uls and ult
     } texture_tile[8];
     bool textures_changed[2];
 
@@ -687,7 +688,9 @@ class Interpreter {
         float repeat[2][2]; // how long one of both textures is in the world, along s and t
         // How far draws with these textures have moved them. They may do it at different speeds.
         struct Movement {
-            float now[2][2]; // in repeats
+            float speed[2][2]; // in repeats per game tick. It tells draws apart that meet at the same place.
+            float now[2][2];   // in repeats
+            double tick;       // when it was there
             WaterTextures textures;
             uint32_t picture;
         };
