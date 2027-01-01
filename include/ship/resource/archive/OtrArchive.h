@@ -75,6 +75,7 @@ class OtrArchive final : virtual public Archive {
 
   private:
     HANDLE mHandle;
+    std::mutex mHandleMutex; // StormLib can't read from one archive on two threads at once.
 };
 } // namespace Ship
 

@@ -99,6 +99,12 @@ else()
     target_link_libraries(libultraship PRIVATE libzip::zip)
 endif()
 
+# O2rArchive unpacks the files itself. libzip needs zlib too, so it is always there.
+if (NOT TARGET ZLIB::ZLIB)
+    find_package(ZLIB REQUIRED)
+endif()
+target_link_libraries(libultraship PRIVATE ZLIB::ZLIB)
+
 find_package(nlohmann_json REQUIRED)
 target_link_libraries(libultraship PUBLIC nlohmann_json::nlohmann_json)
 

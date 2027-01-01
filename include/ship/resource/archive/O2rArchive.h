@@ -24,8 +24,8 @@ struct File;
  * The ".o2r" format is the successor to the MPQ-based ".otr" format and requires
  * no optional build flags to enable.
  *
- * To improve concurrent read throughput a pool of `zip_t*` handles is maintained
- * internally; reads acquire a handle from the pool and return it when done.
+ * Files can be loaded on several threads at once. They share one `zip_t*` and take turns
+ * to read from it, but each unpacks its file on its own.
  */
 class O2rArchive final : virtual public Archive {
   public:
@@ -37,13 +37,13 @@ class O2rArchive final : virtual public Archive {
     ~O2rArchive();
 
     /**
-     * @brief Opens the ZIP file via libzip, creating the internal handle pool.
+     * @brief Opens the ZIP file via libzip and lists its files.
      * @return true if the file was opened successfully.
      */
     bool Open();
 
     /**
-     * @brief Closes all pooled handles and releases libzip resources.
+     * @brief Closes the ZIP file and releases libzip resources.
      * @return true on success.
      */
     bool Close();
@@ -71,12 +71,7 @@ class O2rArchive final : virtual public Archive {
     std::shared_ptr<File> LoadFile(uint64_t hash);
 
   private:
-    /** @brief Acquires a zip_t* handle from the pool, opening a new one if the pool is empty. */
-    zip_t* GetZipHandle();
-    /** @brief Returns a zip_t* handle back to the pool for reuse. */
-    void ReleaseZipHandle(zip_t* handle);
     zip_t* mZipArchive;
-    std::mutex mPoolMutex;
-    std::vector<zip_t*> mZipArchivePool;
+    std::mutex mZipMutex; // for mZipArchive
 };
 } // namespace Ship

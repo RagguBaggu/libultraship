@@ -18,7 +18,9 @@ OtrArchive::~OtrArchive() {
     SPDLOG_TRACE("destruct otrarchive: {}", GetPath());
 }
 
+// Any thread may load files, they take turns.
 std::shared_ptr<File> OtrArchive::LoadFile(const std::string& filePath) {
+    const std::lock_guard<std::mutex> lock(mHandleMutex);
     if (mHandle == nullptr) {
         SPDLOG_TRACE("Failed to open file {} from mpq archive {}. Archive not open.", filePath, GetPath());
         return nullptr;
@@ -68,12 +70,18 @@ std::shared_ptr<File> OtrArchive::LoadFile(uint64_t hash) {
 }
 
 bool OtrArchive::Open() {
-    const bool opened = SFileOpenArchive(GetPath().c_str(), 0, MPQ_OPEN_READ_ONLY, &mHandle);
+    bool opened;
+    {
+        const std::lock_guard<std::mutex> lock(mHandleMutex); // not any longer: LoadFile below takes it too
+        opened = SFileOpenArchive(GetPath().c_str(), 0, MPQ_OPEN_READ_ONLY, &mHandle);
+        if (!opened) {
+            mHandle = nullptr;
+        }
+    }
     if (opened) {
         SPDLOG_INFO("Opened mpq file \"{}\"", GetPath());
     } else {
         SPDLOG_ERROR("Failed to load mpq file \"{}\"", GetPath());
-        mHandle = nullptr;
         return false;
     }
 
@@ -97,6 +105,7 @@ bool OtrArchive::Open() {
 }
 
 bool OtrArchive::Close() {
+    const std::lock_guard<std::mutex> lock(mHandleMutex);
     bool closed = SFileCloseArchive(mHandle);
     if (!closed) {
         SPDLOG_ERROR("({}) Failed to close mpq {}", GetLastError(), mHandle);
